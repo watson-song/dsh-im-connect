@@ -287,7 +287,7 @@ dsh plugin --profile web add dsh-im-connect
 > 软链，**不会安装本包的依赖**。Node 会从项目真实路径解析
 > `@deepseek-ai/schemastery` 等依赖，所以 link 安装前必须在项目根目录执行
 > `npm install`，并且不要删除项目的 `node_modules`。生产 profile 建议直接装 npm 版
-> （`dsh plugin --profile web add dsh-im-connect@0.1.1`），依赖由 pnpm 管理。
+> （`dsh plugin --profile web add dsh-im-connect@0.2.0`），依赖由 pnpm 管理。
 >
 > 如果启动时看到
 > `Cannot find package '@deepseek-ai/schemastery' imported from .../dsh-feishu-connect/lib/index.js`，
@@ -341,7 +341,7 @@ bundle，用户点安装时用 `marketInstallTarget` 生成 `pnpm add` 的 spec�
 - `format: 1`，`title` 必填（`LocalizedText`，必须含 `en`）。
 - 每个插件 `name` 是 npm 包名，`versions` 非空并按 SemVer 降序。
 - `source` 二选一：
-  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.1.0`）；
+  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.0`）；
   - `{ "type": "git", "url": "https://github.com/<owner>/<repo>", "commit": "<40位sha>", "path": "可选子目录" }`。
 
 发布流程：
