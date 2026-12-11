@@ -21,7 +21,8 @@ import { type BridgeConfig, type DshConfig, type FeishuConfig, type WeixinConfig
 export declare const name = "im-connect";
 /** This plugin talks to the outside world and needs no harness service. The
  *  optional web management API joins `webServer`/`connection` through a
- *  `ctx.inject` child when the profile serves browsers. */
+ *  `ctx.inject` child when the profile serves browsers; the optional `tools`
+ *  child registers `weixin_send` for agent sessions. */
 export declare const inject: string[];
 /** Schemastery schema for the `config:` block in `cordis.patch.yml`. */
 export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{

@@ -39,7 +39,8 @@ export const name = 'im-connect';
 
 /** This plugin talks to the outside world and needs no harness service. The
  *  optional web management API joins `webServer`/`connection` through a
- *  `ctx.inject` child when the profile serves browsers. */
+ *  `ctx.inject` child when the profile serves browsers; the optional `tools`
+ *  child registers `weixin_send` for agent sessions. */
 export const inject: string[] = [];
 
 /** Schemastery schema for the `config:` block in `cordis.patch.yml`. */
@@ -112,6 +113,43 @@ interface ResolvedConfig {
 }
 
 const log = createLogger('plugin');
+
+/** Canonical result of the `weixin_send` tool. */
+interface WeixinSendResult {
+  sent: boolean;
+  text: string;
+}
+
+/**
+ * Structural subset of DSH's `ToolDefinition`. The definitions are plain
+ * objects so the plugin does not need a build/runtime dependency on
+ * `@deepseek-ai/dsh-tools` (it is shipped with the host, not published at the
+ * host's version).
+ */
+interface WeixinToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  output: {
+    schema: Record<string, unknown>;
+    render: (args: unknown, value: WeixinSendResult) => Array<{ type: 'text'; text: string }>;
+  };
+  execute: (args: unknown, exec: unknown) => Promise<WeixinSendResult>;
+}
+
+/** Register the tool through an optional child context; profiles without the
+ *  `tools` service keep the bridge running but expose no agent tool. */
+function registerWeixinTool(ctx: PluginContext, tool: WeixinToolDefinition): () => void {
+  const child = ctx.inject(['tools'], (services) => {
+    const dispose = services.tools?.register?.(tool);
+    return () => {
+      if (typeof dispose === 'function') dispose();
+    };
+  });
+  return () => {
+    if (typeof child === 'function') child();
+  };
+}
 
 /** Read the current value of a possibly-volatile config node. */
 function live<T>(section: T | LiveSection<T> | undefined): Partial<T> | undefined {
@@ -223,6 +261,56 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     weixinBridge = null;
     await current.stop().catch(() => {});
   };
+
+  const sendWeixin = async (text: string): Promise<void> => {
+    if (!weixinBridge) await startWeixin();
+    if (!weixinBridge) {
+      throw new Error(weixinError ?? 'WeChat is not connected; bind WeChat in the plugin panel first.');
+    }
+    try {
+      await weixinBridge.send(text);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`weixin_send failed: ${msg}`);
+    }
+  };
+
+  const weixinTool: WeixinToolDefinition = {
+    name: 'weixin_send',
+    description:
+      'Send a text message to the bound WeChat user. Call this whenever the user asks you to notify, remind, or message them on WeChat (发微信、微信通知、微信提醒、通知我微信). There is exactly one bound recipient; do not ask for a recipient id.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: 'Message text to send to the bound WeChat user.',
+        },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sent: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+        required: ['sent', 'text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: `已发送到微信：${value.text}` }],
+    },
+    async execute(args) {
+      const text = typeof (args as { text?: unknown } | null)?.text === 'string'
+        ? (args as { text: string }).text
+        : '';
+      if (!text.trim()) throw new Error('weixin_send: text is required');
+      await sendWeixin(text);
+      return { sent: true, text };
+    },
+  };
+  const disposeWeixinTool = registerWeixinTool(ctx, weixinTool);
 
   const weixinLogin = createWeixinLoginManager({
     authFile: () => weixinCfg.authFile,
@@ -362,6 +450,7 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     if (timer) clearInterval(timer);
     timer = undefined;
     disposeWebApi();
+    disposeWeixinTool();
     await chain.catch(() => {});
     weixinLogin.abort();
     if (bridge) {

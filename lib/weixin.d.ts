@@ -71,6 +71,8 @@ export declare function createWeixinLoginManager(opts: {
 }): WeixinLoginManager;
 export interface WeixinBridge {
     stop: () => Promise<void>;
+    /** Send a plain-text message to the bound WeChat user. */
+    send: (text: string) => Promise<void>;
 }
 export declare function startWeixinBridge(cfg: {
     dsh: DshConfig;

@@ -124,6 +124,19 @@ npm start -- --task "用一个词回答：OK"
 - 微信与飞书两条通道**相互独立**，可单独或同时启用。
 - iLink 目前仅支持文本：图片 / 文件消息回「目前只支持文本消息」。
 
+### 微信主动通知（`weixin_send`）
+
+插件通过可选的 `ctx.inject(['tools'])` 注册一个 Agent Tool `weixin_send`：
+
+- 参数只有 `text`；没有收件人参数，固定发给当前绑定的那一个微信用户；
+- 在任意会话里让 agent “发微信通知我 / 提醒我 / 微信告诉我”时，它会调用该 tool；
+- 微信桥接未启动时会尝试启动；未绑定/未连接会返回明确错误；
+- iLink 的 `sendmessage` 依赖最近一次入站消息的 `context_token`；如果 bot 重启后还没
+  收到过该用户的消息，先让用户给 bot 发一条消息再试。
+
+> 这是主动发消息能力：会话中的提示注入可能让 agent 给绑定用户发内容。当前只有单一绑定
+> 用户，先保持最小实现；需要更严格边界时可以在 tool 里加确认或内容白名单。
+
 ## 4. 常驻（macOS launchd，登录自启 + 崩溃拉起）
 
 项目自带安装脚本，会按当前机器把绝对路径写进 plist 并加载：
@@ -198,6 +211,8 @@ scripts/            # install/uninstall-launchd.sh
 - `package.json` 里 `"dsh": { "bundle": { "patch": "./cordis.patch.yml" } }` 声明补丁入口。
 - `cordis.patch.yml` 把插件 `dsh-im-connect`（即 `lib/index.js`）`insert` 进 profile。
 - 插件入口导出 `name` / `inject` / `Config`（schemastery 校验）/ `apply(ctx, config)`。
+- 注册 Agent Tool `weixin_send`（通过可选 `ctx.inject(['tools'])`）：会话可以主动给
+  绑定的微信用户发通知。
 - 附带 client UI 伴随包（`dsh.client` + `./client`）：装好后可在 Web 端
   **Plugins → Installed plugins → IM 连接 → 配置** 页直接填写凭证与参数。
 
@@ -264,8 +279,9 @@ dsh plugin --profile web add dsh-im-connect
 不经过插件，走 dsh 凭据服务（见上文 provider.yml 说明）。
 
 > 插件内部的“驱动 agent”方式与独立进程完全一致：仍然 spawn `dsh --profile headless`。
-> 好处是行为可预测、与 CLI 一致；插件本体不直接调用模型，也不需要任何 harness 服务
-> （`inject` 为空）。想改成进程内原生 `ctx.agents` 也可以，但那是更大的改动。
+> 好处是行为可预测、与 CLI 一致；插件本体不直接调用模型，只通过可选的
+> `ctx.inject(['tools'])` 注册 `weixin_send`，以及可选的 `webServer`/`connection`
+> 管理面板路由。想改成进程内原生 `ctx.agents` 也可以，但那是更大的改动。
 
 > **`link:` 安装的依赖解析**：`dsh plugin add /path/to/repo` 只会在 profile 里放一个
 > 软链，**不会安装本包的依赖**。Node 会从项目真实路径解析

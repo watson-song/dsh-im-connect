@@ -345,6 +345,8 @@ export function createWeixinLoginManager(opts: {
 
 export interface WeixinBridge {
   stop: () => Promise<void>;
+  /** Send a plain-text message to the bound WeChat user. */
+  send: (text: string) => Promise<void>;
 }
 
 interface ReplyTarget {
@@ -407,7 +409,7 @@ export async function startWeixinBridge(
       signal,
     });
 
-  const sendText = async (target: ReplyTarget, text: string): Promise<void> => {
+  const sendText = async (target: ReplyTarget, text: string, strict = false): Promise<void> => {
     for (const chunk of splitText(text)) {
       try {
         await api('/ilink/bot/sendmessage', {
@@ -423,6 +425,7 @@ export async function startWeixinBridge(
         });
       } catch (err) {
         log.error('sendmessage failed:', err instanceof Error ? err.message : err);
+        if (strict) throw err;
         break; // don't hammer the backend across chunks
       }
     }
@@ -455,6 +458,9 @@ export async function startWeixinBridge(
   };
 
   const queue = new ChatQueue();
+  /** Latest inbound context token for the bound user, used by the send tool. */
+  let boundFrom: string | undefined;
+  let boundContextToken: string | undefined;
 
   const handleTask = async (chatId: string, target: ReplyTarget, task: string): Promise<void> => {
     const workspace = store.getWorkspace(chatId);
@@ -555,6 +561,12 @@ export async function startWeixinBridge(
     }
     const from = m.from_user_id;
     if (!from) return;
+    // Remember the bound user's latest conversation token so the agent tool can
+    // send an out-of-band notification without waiting for a reply.
+    if (!auth.ilinkUserId || from === auth.ilinkUserId) {
+      boundFrom = from;
+      boundContextToken = m.context_token;
+    }
     const text = extractText(m.item_list);
     if (!text) return; // text-only channel for now
     const target: ReplyTarget = { to: from, contextToken: m.context_token };
@@ -603,6 +615,12 @@ export async function startWeixinBridge(
 
   log.info(`weixin bridge started (base=${base}, bot=${auth.ilinkBotId || auth.ilinkUserId})`);
 
+  const send = async (text: string): Promise<void> => {
+    const to = auth.ilinkUserId ?? boundFrom;
+    if (!to) throw new Error('No bound WeChat user; scan the QR login first.');
+    await sendText({ to, contextToken: boundContextToken }, text, true);
+  };
+
   return {
     stop: async () => {
       stopped = true;
@@ -614,5 +632,6 @@ export async function startWeixinBridge(
       }
       store.flush();
     },
+    send,
   };
 }
