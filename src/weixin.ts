@@ -352,6 +352,13 @@ interface ReplyTarget {
   contextToken?: string;
 }
 
+/**
+ * iLink can hand the same update to more than one long-poll client, and a
+ * plugin remount can briefly leave two clients alive. Keep the dedupe set at
+ * module scope so every bridge instance in this process shares it.
+ */
+const seen = new Set<string>();
+
 /** Split long answers on newline boundaries to stay under per-message limits. */
 function splitText(text: string, max = 1800): string[] {
   if (text.length <= max) return [text];
@@ -448,7 +455,6 @@ export async function startWeixinBridge(
   };
 
   const queue = new ChatQueue();
-  const seen = new Set<string>();
 
   const handleTask = async (chatId: string, target: ReplyTarget, task: string): Promise<void> => {
     const workspace = store.getWorkspace(chatId);
@@ -537,6 +543,7 @@ export async function startWeixinBridge(
 
   const handleInbound = (m: { message_type?: number; message_id?: number; seq?: number; from_user_id?: string; context_token?: string; item_list?: unknown }): void => {
     if (!m || m.message_type === 2) return; // skip the bot's own messages
+    log.debug(`inbound message_type=${m.message_type} id=${m.message_id ?? '-'} seq=${m.seq ?? '-'}`);
     const id = String(m.message_id ?? m.seq ?? '');
     if (id) {
       if (seen.has(id)) return;

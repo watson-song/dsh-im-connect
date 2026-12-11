@@ -162,6 +162,8 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
 
   let bridge: Bridge | null = null;
   let weixinBridge: WeixinBridge | null = null;
+  /** In-flight `startWeixinBridge`; keeps remounts from starting two pollers. */
+  let weixinStarting: Promise<void> | null = null;
   let weixinError: string | null = null;
   let lastCreds = '';
   let lastError: string | null = null;
@@ -180,19 +182,42 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     weixin: weixinCfg,
   };
 
-  const startWeixin = async (): Promise<void> => {
-    if (weixinBridge) return;
-    try {
-      weixinBridge = await startWeixinBridge(weixinView, store);
-      weixinError = null;
-      log.info('weixin bridge active');
-    } catch (err) {
-      weixinError = err instanceof Error ? err.message : String(err);
-      log.error(`failed to start Weixin bridge: ${weixinError}`);
-    }
+  /**
+   * Start the WeChat bridge at most once per apply. `startWeixinBridge` is
+   * async: without the in-flight promise, two callers (apply + a QR-login
+   * confirmation, or a remount racing the previous apply) both pass the
+   * `weixinBridge` null check. The loser then overwrites the field and its
+   * long-poll loop is orphaned — every inbound message is processed twice.
+   */
+  const startWeixin = (): Promise<void> => {
+    if (disposed || weixinBridge) return Promise.resolve();
+    if (weixinStarting) return weixinStarting;
+    weixinStarting = (async () => {
+      try {
+        const started = await startWeixinBridge(weixinView, store);
+        // A remount may dispose this apply while the bridge was starting:
+        // tear the fresh poller down instead of leaking it.
+        if (disposed) {
+          await started.stop().catch(() => {});
+          return;
+        }
+        weixinBridge = started;
+        weixinError = null;
+        log.info('weixin bridge active');
+      } catch (err) {
+        weixinError = err instanceof Error ? err.message : String(err);
+        log.error(`failed to start Weixin bridge: ${weixinError}`);
+      } finally {
+        weixinStarting = null;
+      }
+    })();
+    return weixinStarting;
   };
 
   const stopWeixin = async (): Promise<void> => {
+    // A stop can race an in-flight start (remount / disconnect): wait for the
+    // start to settle so the fresh bridge is the one that gets stopped.
+    if (weixinStarting) await weixinStarting.catch(() => {});
     if (!weixinBridge) return;
     const current = weixinBridge;
     weixinBridge = null;
