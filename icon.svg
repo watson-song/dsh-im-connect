@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="IM Connect">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b7fff"/>
+      <stop offset="1" stop-color="#00c3ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <path d="M16 22c0-2.2 1.8-4 4-4h24c2.2 0 4 1.8 4 4v16c0 2.2-1.8 4-4 4H30l-9 7v-7h-1c-2.2 0-4-1.8-4-4V22z" fill="#fff"/>
+  <circle cx="24" cy="30" r="2.6" fill="#2b7fff"/>
+  <circle cx="32" cy="30" r="2.6" fill="#2b7fff"/>
+  <circle cx="40" cy="30" r="2.6" fill="#2b7fff"/>
+</svg>

@@ -1,0 +1,32 @@
+{
+  "logLevel": "info",
+
+  "feishu": {
+    "appId": "cli_xxxxxxxxxxxxxxxx",
+    "appSecret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "encryptKey": "",
+    "verificationToken": ""
+  },
+
+  "dsh": {
+    "binPath": "dsh",
+    "profile": "headless",
+    "patchFile": "./provider.yml",
+    "workspace": ".",
+    "permissionMode": "workspace-write",
+    "approvalPolicy": "never",
+    "addDirs": [],
+    "timeoutMinutes": 30
+  },
+
+  "bridge": {
+    "allowChatIds": [],
+    "allowSenderIds": [],
+    "showThinking": true,
+    "streamThrottleMs": 1200,
+    "ackText": "收到，正在执行…",
+    "errorText": "⚠️ 执行失败："
+  },
+
+  "sessionStore": ".dsh-sessions.json"
+}

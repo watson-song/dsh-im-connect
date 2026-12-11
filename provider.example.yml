@@ -1,0 +1,35 @@
+# dsh provider patch TEMPLATE — copy to provider.yml and fill in your gateway.
+# This lets headless runs use a custom provider instead of deepseek-official.
+#
+# apiKeyEnv is the NAME of the credential, not the key itself. The bridge
+# passes a bundled patch that enables dsh's credential store in headless, so
+# dsh resolves this name from `$DSH_HOME/.credentials.yaml` (default
+# `~/.dsh/.credentials.yaml` — the same store the Web "Models" page writes).
+# Store your key there once under the same name, or export it in the
+# environment; the bridge never passes a key. Example credentials entry:
+#
+#   refs:
+#     MY_GATEWAY_KEY: sk-...
+#
+# If your gateway authenticates with a fixed header instead of an API key,
+# keep a private token in `headers` and give apiKeyEnv any stored ref name.
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      my-gateway:
+        apiKeyEnv: MY_GATEWAY_KEY       # ref name stored in ~/.dsh/.credentials.yaml
+        api: anthropic-messages          # or openai-completions, etc.
+        baseURL: https://your-gateway.example.com
+        # For a header-authenticated gateway (like an internal proxy); remove
+        # this block for standard API-key providers (OpenAI/Anthropic/etc.).
+        # headers:
+        #   Authorization: Bearer <YOUR_GATEWAY_TOKEN>
+        models:
+          - id: <model-id>
+            name: <model-id>
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: my-gateway
+    model: <model-id>

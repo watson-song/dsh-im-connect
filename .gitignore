@@ -1,0 +1,10 @@
+node_modules/
+config.json
+provider.yml
+*.log
+.dsh-sessions.json
+.DS_Store
+probe_sdk.mjs
+headless-credentials.yml
+.dsh-weixin-auth.json
+.credentials.yaml

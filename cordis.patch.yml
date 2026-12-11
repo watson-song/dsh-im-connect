@@ -1,0 +1,29 @@
+# Bundles are composed into a profile's cordis graph. This insert adds the
+# Feishu bridge plugin. Secrets are read from the host environment so the patch
+# file can be published as-is:
+#   FEISHU_APP_ID, FEISHU_APP_SECRET        (required)
+#   FEISHU_ENCRYPT_KEY, FEISHU_VERIFICATION_TOKEN  (only if the app enables them)
+#   DEEPSEEK_API_KEY                        (credential for the headless profile)
+#   DSH_FEISHU_WORKSPACE                    (project directory the agent operates on)
+#
+# To hard-code values instead, replace each !!js expression with a literal.
+- insert:
+    - id: im-connect
+      name: dsh-im-connect
+      config:
+        logLevel: info
+        feishu:
+          appId: !!js "process.env.FEISHU_APP_ID ?? ''"
+          appSecret: !!js "process.env.FEISHU_APP_SECRET ?? ''"
+          encryptKey: !!js "process.env.FEISHU_ENCRYPT_KEY"
+          verificationToken: !!js "process.env.FEISHU_VERIFICATION_TOKEN"
+        dsh:
+          profile: headless
+          workspace: !!js "process.env.DSH_FEISHU_WORKSPACE ?? process.env.DSH_HOME ?? process.cwd()"
+          permissionMode: workspace-write
+          approvalPolicy: never
+          timeoutMinutes: 30
+          patchFile: !!js "process.env.DSH_FEISHU_PATCH"   # optional provider overlay
+        bridge:
+          showThinking: true
+          streamThrottleMs: 1200

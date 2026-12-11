@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "IM 连接",
+    "description": "在飞书（Lark）或微信里与 DeepSeek Harness 对话。每个聊天拥有独立可续接的 dsh 会话，回复回传到聊天中。",
+    "detail": "docs/DETAIL.md"
+  }
+}

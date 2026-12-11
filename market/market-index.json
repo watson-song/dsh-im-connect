@@ -1,0 +1,83 @@
+{
+  "format": 1,
+  "title": {
+    "en": "DeepSeek Harness community plugins",
+    "zh": "DeepSeek Harness 社区插件"
+  },
+  "description": {
+    "en": "A community plugin index. Add this URL as a market source in dsh.",
+    "zh": "社区插件索引。在 dsh 中把此 URL 添加为市场源。"
+  },
+  "metadata": {
+    "categories": {
+      "channels": {
+        "title": {
+          "en": "Channels",
+          "zh": "渠道"
+        }
+      }
+    },
+    "labels": {
+      "community": {
+        "title": {
+          "en": "Community",
+          "zh": "社区"
+        }
+      }
+    },
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "dsh-im-connect",
+      "title": {
+        "en": "IM Connect",
+        "zh": "IM 连接"
+      },
+      "description": {
+        "en": "Chat with DeepSeek Harness from Feishu (Lark) or WeChat. Each chat keeps its own resumable session and replies stream back to the chat.",
+        "zh": "在飞书或微信里与 DeepSeek Harness 对话。每个会话独立且可续接，回复回传到聊天中。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJGZWlzaHUgY29ubmVjdCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMmI3ZmZmIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzAwYzNmZiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9InVybCgjZykiLz4KICA8cGF0aCBkPSJNMTYgMjJjMC0yLjIgMS44LTQgNC00aDI0YzIuMiAwIDQgMS44IDQgNHYxNmMwIDIuMi0xLjggNC00IDRIMzBsLTkgN3YtN2gtMWMtMi4yIDAtNC0xLjgtNC00VjIyeiIgZmlsbD0iI2ZmZiIvPgogIDxjaXJjbGUgY3g9IjI0IiBjeT0iMzAiIHI9IjIuNiIgZmlsbD0iIzJiN2ZmZiIvPgogIDxjaXJjbGUgY3g9IjMyIiBjeT0iMzAiIHI9IjIuNiIgZmlsbD0iIzJiN2ZmZiIvPgogIDxjaXJjbGUgY3g9IjQwIiBjeT0iMzAiIHI9IjIuNiIgZmlsbD0iIzJiN2ZmZiIvPgo8L3N2Zz4K",
+      "author": "dsh-im-connect",
+      "metadata": {
+        "category": "channels",
+        "keywords": [
+          "feishu",
+          "lark",
+          "wechat",
+          "im",
+          "chat",
+          "bridge",
+          "connector"
+        ],
+        "labels": [
+          "community"
+        ],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.1.1",
+          "publishTimestamp": 1796909218,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-0"
+          }
+        },
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1796902067,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-0"
+          }
+        }
+      ]
+    }
+  ]
+}

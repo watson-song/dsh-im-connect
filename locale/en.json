@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "IM Connect",
+    "description": "Chat with DeepSeek Harness from Feishu (Lark) or WeChat. Each chat gets its own resumable dsh session; replies stream back to the chat.",
+    "detail": "docs/DETAIL.md"
+  }
+}
