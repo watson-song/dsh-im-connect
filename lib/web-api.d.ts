@@ -7,9 +7,12 @@ import type { WeixinChannelStatus, WeixinLoginSnapshot } from './weixin.js';
  * through any generic remote — settings/configForms only serves plugin
  * configuration — so the Host side registers one HTTP route on the shared
  * web server (`ctx.webServer`), the same extension point the shipped
- * packages use for their own browser-facing endpoints. The browser calls it
- * same-origin, so the GUI's existing browser-session cookie authenticates it
- * through `ctx.connection.admit()`, exactly like the shipped `/api` bridge.
+ * packages use for their own browser-facing endpoints. The route declares
+ * `auth: 'required'`, so the shared web server authenticates the GUI's
+ * browser-session cookie before the handler runs and passes the admitted
+ * `peer`; the handler must not call `connection.admit()` a second time.
+ * (DSH 0.3.0 changed that method's request shape, and a duplicate admission
+ * attempt throws, which surfaced as HTTP 500 in the panel.)
  *
  * Endpoints (all JSON, `Cache-Control: no-store`):
  *   GET  /im-connect/api/state              → bridge status + all mappings

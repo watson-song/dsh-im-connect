@@ -9,9 +9,12 @@ import type { WeixinChannelStatus, WeixinLoginSnapshot } from './weixin.js';
  * through any generic remote — settings/configForms only serves plugin
  * configuration — so the Host side registers one HTTP route on the shared
  * web server (`ctx.webServer`), the same extension point the shipped
- * packages use for their own browser-facing endpoints. The browser calls it
- * same-origin, so the GUI's existing browser-session cookie authenticates it
- * through `ctx.connection.admit()`, exactly like the shipped `/api` bridge.
+ * packages use for their own browser-facing endpoints. The route declares
+ * `auth: 'required'`, so the shared web server authenticates the GUI's
+ * browser-session cookie before the handler runs and passes the admitted
+ * `peer`; the handler must not call `connection.admit()` a second time.
+ * (DSH 0.3.0 changed that method's request shape, and a duplicate admission
+ * attempt throws, which surfaced as HTTP 500 in the panel.)
  *
  * Endpoints (all JSON, `Cache-Control: no-store`):
  *   GET  /im-connect/api/state              → bridge status + all mappings
@@ -127,10 +130,16 @@ export function registerFeishuWebApi(ctx: PluginContext, api: FeishuWebApi): () 
   const child = ctx.inject(['webServer', 'connection'], (svc) => {
     const webServer = svc.webServer;
     const connection = svc.connection;
+    // DSH 0.3.0+ authorizes a route itself from its `auth` policy (and passes
+    // the admitted peer to the handler). Older web servers ignore `auth`, so
+    // they still need the explicit admission call. Never do both: a duplicate
+    // admission under 0.3.0 throws, which is what surfaced as HTTP 500.
+    const legacyAuthorize = typeof webServer.authorize !== 'function';
 
     const route = {
       kind: 'prefix' as const,
       path: FEISHU_API_PREFIX,
+      auth: 'required' as const,
       handler: (req: IncomingMessage, res: ServerResponse): void => {
         void handle(req, res).catch(() => {
           if (!res.headersSent) sendEmpty(res, 500, 'internal error');
@@ -140,12 +149,12 @@ export function registerFeishuWebApi(ctx: PluginContext, api: FeishuWebApi): () 
     };
 
     const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-      // Authenticate like every shipped Host API route: the GUI's browser
-      // session cookie must admit this request, else 401/403.
-      const admission = connection.admit(req) as { rejection?: number };
-      if (admission && typeof admission.rejection === 'number') {
-        sendEmpty(res, admission.rejection, admission.rejection === 401 ? 'unauthorized' : 'forbidden');
-        return;
+      if (legacyAuthorize) {
+        const admission = connection.admit(req) as { rejection?: number };
+        if (admission && typeof admission.rejection === 'number') {
+          sendEmpty(res, admission.rejection, admission.rejection === 401 ? 'unauthorized' : 'forbidden');
+          return;
+        }
       }
 
       let url: URL;

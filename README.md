@@ -175,7 +175,7 @@ src/
   feishu.ts         # 飞书长连接、事件分发、卡片流式回写
   weixin.ts         # 微信 iLink Bot 长轮询、扫码登录、收发
   session-store.ts  # chat_id → sessionId 持久化
-  web-api.ts        # 侧边栏面板的管理 API（/im-connect/api，走 connection 准入）
+  web-api.ts        # 侧边栏面板的管理 API（/im-connect/api，web server required-auth 路由）
   logger.ts         # 极简日志
 client.js           # client UI 伴随包（插件页配置表单 + 左侧栏管理面板）
 lib/                # 编译产物（插件入口 lib/index.js，CLI lib/cli.js）
@@ -254,9 +254,12 @@ Web 端左侧栏有一个本插件的入口（聊天气泡图标，排在"日程
   > 续接会失败（回执会直接显示 `already owned by an active write handle`）。
   > 在侧栏把该会话**归档**即可释放；失败时错误详情现在会写入飞书回执。
 
-面板数据走插件在 web server 上注册的专属路由 `/im-connect/api`，
-用 GUI 浏览器会话鉴权（`ctx.connection.admit`），与官方 `/api` 桥接同一准入方式；
-写操作额外校验 Origin。没有 web server 的 headless 组合不注册该路由，桥接不受影响。
+面板数据走插件在 web server 上注册的专属路由 `/im-connect/api`，路由声明
+`auth: 'required'`：DSH 0.3.0+ 由共享 web server 统一用 GUI 浏览器会话鉴权并把
+admitted peer 传给 handler；更老的 web server 忽略 `auth`，插件才回退到
+`connection.admit`。**不要同时做两次准入**——0.3.0 的 `admit` 请求形状已变，重复
+调用会抛错并显示为面板 500。写操作额外校验 Origin。没有 web server 的 headless
+组合不注册该路由，桥接不受影响。
 
 ### 构建
 
@@ -291,7 +294,7 @@ dsh plugin --profile web add dsh-im-connect
 > 软链，**不会安装本包的依赖**。Node 会从项目真实路径解析
 > `@deepseek-ai/schemastery` 等依赖，所以 link 安装前必须在项目根目录执行
 > `npm install`，并且不要删除项目的 `node_modules`。生产 profile 建议直接装 npm 版
-> （`dsh plugin --profile web add dsh-im-connect@0.2.1`），依赖由 pnpm 管理。
+> （`dsh plugin --profile web add dsh-im-connect@0.2.2`），依赖由 pnpm 管理。
 >
 > 如果启动时看到
 > `Cannot find package '@deepseek-ai/schemastery' imported from .../dsh-feishu-connect/lib/index.js`，
@@ -345,7 +348,7 @@ bundle，用户点安装时用 `marketInstallTarget` 生成 `pnpm add` 的 spec�
 - `format: 1`，`title` 必填（`LocalizedText`，必须含 `en`）。
 - 每个插件 `name` 是 npm 包名，`versions` 非空并按 SemVer 降序。
 - `source` 二选一：
-  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.1`）；
+  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.2`）；
   - `{ "type": "git", "url": "https://github.com/<owner>/<repo>", "commit": "<40位sha>", "path": "可选子目录" }`。
 
 发布流程：
