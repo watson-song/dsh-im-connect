@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import QRCode from 'qrcode';
 import type { BridgeConfig, DshConfig, WeixinConfig } from './config.js';
@@ -39,7 +39,12 @@ export interface WeixinAuth {
 }
 
 export function saveWeixinAuth(file: string, auth: WeixinAuth): void {
-  writeFileSync(file, JSON.stringify(auth, null, 2), 'utf8');
+  writeFileSync(file, JSON.stringify(auth, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* best effort on platforms without POSIX modes */
+  }
 }
 
 export function loadWeixinAuth(file: string): WeixinAuth {
@@ -57,6 +62,81 @@ export function loadWeixinAuth(file: string): WeixinAuth {
     baseUrl: raw.baseUrl ?? DEFAULT_WEIXIN_BASE_URL,
     savedAt: raw.savedAt ?? 0,
   };
+}
+
+// ── Conversation context tokens ──────────────────────────────────────────────
+
+/**
+ * iLink issues a `context_token` with every inbound message and requires it on
+ * every outbound `sendmessage`; without one the server answers HTTP 200 with
+ * `ret: -2, errmsg: "prepare failed"`. The token is a conversation capability,
+ * not a user id, and expires after roughly a day without an inbound message.
+ * Persisting the latest one lets the agent send after a bridge restart; the
+ * server remains the authority on whether it is still valid.
+ */
+const CONTEXT_FILE = '.dsh-weixin-context.json';
+
+interface ContextEntry {
+  token: string;
+  savedAt: number;
+}
+
+type ContextMap = Record<string, ContextEntry>;
+
+function contextFileFor(authFile: string): string {
+  return join(dirname(authFile), CONTEXT_FILE);
+}
+
+function loadContexts(file: string): ContextMap {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object') return {};
+    const out: ContextMap = {};
+    for (const [userId, entry] of Object.entries(raw as Record<string, unknown>)) {
+      const e = entry as Partial<ContextEntry> | null;
+      if (e && typeof e.token === 'string' && e.token.length > 0) {
+        out[userId] = { token: e.token, savedAt: typeof e.savedAt === 'number' ? e.savedAt : 0 };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveContexts(file: string, contexts: ContextMap): void {
+  try {
+    writeFileSync(file, JSON.stringify(contexts, null, 2), { encoding: 'utf8', mode: 0o600 });
+    chmodSync(file, 0o600);
+  } catch (err) {
+    log.warn('failed to persist WeChat context tokens:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** A rejected `sendmessage`, carrying whether retrying after a new inbound message may help. */
+export class WeixinSendError extends Error {
+  constructor(
+    message: string,
+    readonly code: 'context-token' | 'send-failed',
+    readonly ret?: number,
+  ) {
+    super(message);
+    this.name = 'WeixinSendError';
+  }
+}
+
+interface SendMessageResponse {
+  ret?: number;
+  errcode?: number;
+  errmsg?: string;
+  message_id?: number | string;
+}
+
+/** Normalize the iLink application-level result; HTTP 200 alone is not success. */
+function sendFailure(res: SendMessageResponse | undefined): { ret: number; errmsg: string } | null {
+  const ret = res?.ret ?? res?.errcode ?? 0;
+  if (ret === 0) return null;
+  return { ret, errmsg: typeof res?.errmsg === 'string' ? res.errmsg : '' };
 }
 
 // ── HTTP / protocol helpers ──────────────────────────────────────────────────
@@ -412,7 +492,7 @@ export async function startWeixinBridge(
   const sendText = async (target: ReplyTarget, text: string, strict = false): Promise<void> => {
     for (const chunk of splitText(text)) {
       try {
-        await api('/ilink/bot/sendmessage', {
+        const res = await api<SendMessageResponse>('/ilink/bot/sendmessage', {
           msg: {
             from_user_id: '',
             to_user_id: target.to,
@@ -423,7 +503,28 @@ export async function startWeixinBridge(
             item_list: [{ type: 1, text_item: { text: chunk } }],
           },
         });
+        const failure = sendFailure(res);
+        if (failure) {
+          const detail = `sendmessage ret=${failure.ret}${failure.errmsg ? ` (${failure.errmsg})` : ''}`;
+          log.error(detail);
+          if (failure.ret === -2 && /prepare failed/i.test(failure.errmsg)) {
+            if (strict) {
+              throw new WeixinSendError(
+                '微信拒绝了这条消息：会话令牌缺失或已过期（ret=-2, prepare failed）。' +
+                  '请先在微信里给 bot 发一条消息激活会话，再重试。',
+                'context-token',
+                failure.ret,
+              );
+            }
+            break; // reply path: the chat is simply not reachable right now
+          }
+          if (strict) {
+            throw new WeixinSendError(`微信发送失败：${detail}`, 'send-failed', failure.ret);
+          }
+          break; // don't hammer the backend across chunks
+        }
       } catch (err) {
+        if (err instanceof WeixinSendError) throw err;
         log.error('sendmessage failed:', err instanceof Error ? err.message : err);
         if (strict) throw err;
         break; // don't hammer the backend across chunks
@@ -459,8 +560,12 @@ export async function startWeixinBridge(
 
   const queue = new ChatQueue();
   /** Latest inbound context token for the bound user, used by the send tool. */
-  let boundFrom: string | undefined;
-  let boundContextToken: string | undefined;
+  const contextFile = contextFileFor(cfg.weixin.authFile);
+  const contexts = loadContexts(contextFile);
+  let boundFrom: string | undefined = auth.ilinkUserId;
+  let boundContextToken: string | undefined = auth.ilinkUserId
+    ? contexts[auth.ilinkUserId]?.token
+    : undefined;
 
   const handleTask = async (chatId: string, target: ReplyTarget, task: string): Promise<void> => {
     const workspace = store.getWorkspace(chatId);
@@ -566,6 +671,10 @@ export async function startWeixinBridge(
     if (!auth.ilinkUserId || from === auth.ilinkUserId) {
       boundFrom = from;
       boundContextToken = m.context_token;
+      if (m.context_token) {
+        contexts[from] = { token: m.context_token, savedAt: Date.now() };
+        saveContexts(contextFile, contexts);
+      }
     }
     const text = extractText(m.item_list);
     if (!text) return; // text-only channel for now
@@ -618,7 +727,27 @@ export async function startWeixinBridge(
   const send = async (text: string): Promise<void> => {
     const to = auth.ilinkUserId ?? boundFrom;
     if (!to) throw new Error('No bound WeChat user; scan the QR login first.');
-    await sendText({ to, contextToken: boundContextToken }, text, true);
+    const token = boundContextToken ?? contexts[to]?.token;
+    if (!token) {
+      throw new WeixinSendError(
+        '微信会话未激活：还没有收到过对方的消息，拿不到 context_token。' +
+          '请先在微信里给 bot 发一条消息，再重试。',
+        'context-token',
+      );
+    }
+    try {
+      await sendText({ to, contextToken: token }, text, true);
+    } catch (err) {
+      if (err instanceof WeixinSendError && err.code === 'context-token') {
+        // The token is single-conversation and expires: drop it so the next
+        // attempt reports the accurate "waiting for an inbound message" state
+        // instead of replaying a dead token.
+        delete contexts[to];
+        saveContexts(contextFile, contexts);
+        boundContextToken = undefined;
+      }
+      throw err;
+    }
   };
 
   return {

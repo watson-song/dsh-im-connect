@@ -12,9 +12,11 @@ to the chat.
 - Streaming progress in a single card (`思考中` → `生成中` → `执行中` → `完成`).
 - Per-chat FIFO queue: two messages in one chat never run concurrently.
 - Optional chat/sender allow-lists, and message de-duplication.
-- Agent tool `weixin_send`: any session can notify the bound WeChat user. It reuses
-  the latest inbound WeChat context token, so the user must have messaged the bot
-  at least once in the current bridge process.
+- Agent tool `weixin_send`: any session can notify the bound WeChat user. The
+  latest inbound `context_token` is persisted next to the auth file (0600), so
+  sends survive a bridge restart; the token still expires after roughly a day
+  without an inbound message. A rejected send surfaces the iLink error instead
+  of reporting success.
 
 ## How it runs
 

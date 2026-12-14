@@ -11,6 +11,12 @@ export interface WeixinAuth {
 }
 export declare function saveWeixinAuth(file: string, auth: WeixinAuth): void;
 export declare function loadWeixinAuth(file: string): WeixinAuth;
+/** A rejected `sendmessage`, carrying whether retrying after a new inbound message may help. */
+export declare class WeixinSendError extends Error {
+    readonly code: 'context-token' | 'send-failed';
+    readonly ret?: number | undefined;
+    constructor(message: string, code: 'context-token' | 'send-failed', ret?: number | undefined);
+}
 export interface WeixinLoginOptions {
     baseUrl?: string;
     botAgent?: string;

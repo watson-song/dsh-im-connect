@@ -131,8 +131,12 @@ npm start -- --task "用一个词回答：OK"
 - 参数只有 `text`；没有收件人参数，固定发给当前绑定的那一个微信用户；
 - 在任意会话里让 agent “发微信通知我 / 提醒我 / 微信告诉我”时，它会调用该 tool；
 - 微信桥接未启动时会尝试启动；未绑定/未连接会返回明确错误；
-- iLink 的 `sendmessage` 依赖最近一次入站消息的 `context_token`；如果 bot 重启后还没
-  收到过该用户的消息，先让用户给 bot 发一条消息再试。
+- iLink 的 `sendmessage` 必须携带最近一次**入站消息**下发的 `context_token`。插件会把
+  它持久化到 auth 文件同目录的 `.dsh-weixin-context.json`（0600），所以 bot 重启后仍可
+  继续发送；
+- token 是会话能力令牌，用户约 24 小时没给 bot 发消息就会过期。这时 iLink 返回
+  `HTTP 200 + ret=-2 / "prepare failed"`，tool 会明确报错并清掉失效 token，而不是
+  像旧版本那样误报“已发送”。处理方式：让用户在微信里给 bot 发任意一条消息，再重试。
 
 > 这是主动发消息能力：会话中的提示注入可能让 agent 给绑定用户发内容。当前只有单一绑定
 > 用户，先保持最小实现；需要更严格边界时可以在 tool 里加确认或内容白名单。
@@ -287,7 +291,7 @@ dsh plugin --profile web add dsh-im-connect
 > 软链，**不会安装本包的依赖**。Node 会从项目真实路径解析
 > `@deepseek-ai/schemastery` 等依赖，所以 link 安装前必须在项目根目录执行
 > `npm install`，并且不要删除项目的 `node_modules`。生产 profile 建议直接装 npm 版
-> （`dsh plugin --profile web add dsh-im-connect@0.2.0`），依赖由 pnpm 管理。
+> （`dsh plugin --profile web add dsh-im-connect@0.2.1`），依赖由 pnpm 管理。
 >
 > 如果启动时看到
 > `Cannot find package '@deepseek-ai/schemastery' imported from .../dsh-feishu-connect/lib/index.js`，
@@ -341,7 +345,7 @@ bundle，用户点安装时用 `marketInstallTarget` 生成 `pnpm add` 的 spec�
 - `format: 1`，`title` 必填（`LocalizedText`，必须含 `en`）。
 - 每个插件 `name` 是 npm 包名，`versions` 非空并按 SemVer 降序。
 - `source` 二选一：
-  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.0`）；
+  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.1`）；
   - `{ "type": "git", "url": "https://github.com/<owner>/<repo>", "commit": "<40位sha>", "path": "可选子目录" }`。
 
 发布流程：
