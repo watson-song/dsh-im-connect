@@ -46,6 +46,9 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
         permissionMode: Schema<string, string, "plain">;
         approvalPolicy: Schema<string, string, "plain">;
         addDirs: Schema<string[], string[], "defined">;
+        model: Schema<string, string, "plain">;
+        modelProvider: Schema<string, string, "defined">;
+        models: Schema<string[], string[], "defined">;
         timeoutMinutes: Schema<number, number, "defined">;
     }>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
         binPath: Schema<string, string, "defined">;
@@ -55,6 +58,9 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
         permissionMode: Schema<string, string, "plain">;
         approvalPolicy: Schema<string, string, "plain">;
         addDirs: Schema<string[], string[], "defined">;
+        model: Schema<string, string, "plain">;
+        modelProvider: Schema<string, string, "defined">;
+        models: Schema<string[], string[], "defined">;
         timeoutMinutes: Schema<number, number, "defined">;
     }>>>, "volatile-defined">;
     bridge: Schema<NoInfer<Schemastery.ObjectS<NoInfer<{
@@ -105,6 +111,9 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
         permissionMode: Schema<string, string, "plain">;
         approvalPolicy: Schema<string, string, "plain">;
         addDirs: Schema<string[], string[], "defined">;
+        model: Schema<string, string, "plain">;
+        modelProvider: Schema<string, string, "defined">;
+        models: Schema<string[], string[], "defined">;
         timeoutMinutes: Schema<number, number, "defined">;
     }>>>, NoInfer<Schemastery.ObjectT<NoInfer<{
         binPath: Schema<string, string, "defined">;
@@ -114,6 +123,9 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
         permissionMode: Schema<string, string, "plain">;
         approvalPolicy: Schema<string, string, "plain">;
         addDirs: Schema<string[], string[], "defined">;
+        model: Schema<string, string, "plain">;
+        modelProvider: Schema<string, string, "defined">;
+        models: Schema<string[], string[], "defined">;
         timeoutMinutes: Schema<number, number, "defined">;
     }>>>, "volatile-defined">;
     bridge: Schema<NoInfer<Schemastery.ObjectS<NoInfer<{
@@ -146,9 +158,13 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
 }>>, "plain">;
 /** The subset of the cordis Context this plugin relies on. */
 interface PluginContext {
-    on(event: 'dispose', listener: () => void | Promise<void>): unknown;
+    on(event: string, listener: (...args: any[]) => unknown): unknown;
     /** Optional-service child context (cordis `ctx.inject`). */
     inject(services: string[], callback: (services: Record<string, any>) => void | (() => void)): unknown;
+    /** Cordis lifecycle effect: its returned disposer runs when the plugin unloads. */
+    effect(callback: () => unknown): unknown;
+    /** Cordis's service lookup (optional here: older hosts may not expose it). */
+    get?(name: string): unknown;
 }
 /**
  * The resolved plugin config: volatile subtrees arrive wrapped as live

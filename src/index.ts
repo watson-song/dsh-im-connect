@@ -12,10 +12,12 @@ import {
   type WeixinConfig,
 } from './config.js';
 import { startBridge, type Bridge } from './feishu.js';
+import { sendFeishuText } from './feishu-send.js';
 import { createLogger, setLogLevel, type LogLevel } from './logger.js';
 import { SessionStore } from './session-store.js';
 import { startWeixinBridge, createWeixinLoginManager, loadWeixinAuth, type WeixinBridge, type WeixinChannelStatus } from './weixin.js';
 import { registerFeishuWebApi, type FeishuBridgeStatus, type FeishuWebApi } from './web-api.js';
+import { createHostSessionRunner } from './host-session.js';
 
 /**
  * `dsh-im-connect` — a cordis plugin that bridges Feishu (Lark) and WeChat
@@ -62,6 +64,9 @@ export const Config = Schema.object({
     permissionMode: Schema.string(),
     approvalPolicy: Schema.string(),
     addDirs: Schema.array(Schema.string()).default([]),
+    model: Schema.string(),
+    modelProvider: Schema.string().default('sf-llm'),
+    models: Schema.array(Schema.string()).default([]),
     timeoutMinutes: Schema.number().default(30),
   })
     .default({})
@@ -87,12 +92,16 @@ export const Config = Schema.object({
 
 /** The subset of the cordis Context this plugin relies on. */
 interface PluginContext {
-  on(event: 'dispose', listener: () => void | Promise<void>): unknown;
+  on(event: string, listener: (...args: any[]) => unknown): unknown;
   /** Optional-service child context (cordis `ctx.inject`). */
   inject(
     services: string[],
     callback: (services: Record<string, any>) => void | (() => void),
   ): unknown;
+  /** Cordis lifecycle effect: its returned disposer runs when the plugin unloads. */
+  effect(callback: () => unknown): unknown;
+  /** Cordis's service lookup (optional here: older hosts may not expose it). */
+  get?(name: string): unknown;
 }
 
 /**
@@ -120,26 +129,34 @@ interface WeixinSendResult {
   text: string;
 }
 
+/** Canonical result of the `feishu_send` tool. */
+interface FeishuSendResult {
+  sent: boolean;
+  text: string;
+  chatId: string;
+  messageId: string;
+}
+
 /**
  * Structural subset of DSH's `ToolDefinition`. The definitions are plain
  * objects so the plugin does not need a build/runtime dependency on
  * `@deepseek-ai/dsh-tools` (it is shipped with the host, not published at the
  * host's version).
  */
-interface WeixinToolDefinition {
+interface SimpleToolDefinition<T> {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
   output: {
     schema: Record<string, unknown>;
-    render: (args: unknown, value: WeixinSendResult) => Array<{ type: 'text'; text: string }>;
+    render: (args: unknown, value: T) => Array<{ type: 'text'; text: string }>;
   };
-  execute: (args: unknown, exec: unknown) => Promise<WeixinSendResult>;
+  execute: (args: unknown, exec: unknown) => Promise<T>;
 }
 
 /** Register the tool through an optional child context; profiles without the
  *  `tools` service keep the bridge running but expose no agent tool. */
-function registerWeixinTool(ctx: PluginContext, tool: WeixinToolDefinition): () => void {
+function registerSimpleTool<T>(ctx: PluginContext, tool: SimpleToolDefinition<T>): () => void {
   const child = ctx.inject(['tools'], (services) => {
     const dispose = services.tools?.register?.(tool);
     return () => {
@@ -182,6 +199,13 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     normalizeSessionStore(config?.sessionStore, baseDir),
     normalizeDsh(live(config?.dsh), baseDir).workspace,
   );
+
+  // In-process resources of the desktop Host. Present only when the profile
+  // mounts the API session controller; the headless profile has none. Lets a
+  // chat continue a Session that runs under a desktop agent preset, which the
+  // preset-less one-shot runner cannot adopt.
+  const hostSessions = createHostSessionRunner((name) => ctx.get?.(name));
+
 
   // Live view over the volatile subtrees; every property access re-reads.
   const view = {
@@ -232,7 +256,7 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     if (weixinStarting) return weixinStarting;
     weixinStarting = (async () => {
       try {
-        const started = await startWeixinBridge(weixinView, store);
+        const started = await startWeixinBridge(weixinView, store, hostSessions);
         // A remount may dispose this apply while the bridge was starting:
         // tear the fresh poller down instead of leaking it.
         if (disposed) {
@@ -275,7 +299,7 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     }
   };
 
-  const weixinTool: WeixinToolDefinition = {
+  const weixinTool: SimpleToolDefinition<WeixinSendResult> = {
     name: 'weixin_send',
     description:
       'Send a text message to the bound WeChat user. Call this whenever the user asks you to notify, remind, or message them on WeChat (发微信、微信通知、微信提醒、通知我微信). There is exactly one bound recipient; do not ask for a recipient id.',
@@ -310,7 +334,68 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
       return { sent: true, text };
     },
   };
-  const disposeWeixinTool = registerWeixinTool(ctx, weixinTool);
+  const disposeWeixinTool = registerSimpleTool(ctx, weixinTool);
+
+  /**
+   * Send one Feishu message through the bot's REST API — independent of the
+   * long connection, so it works whenever the credentials are valid. A
+   * missing chatId targets the most recently active chat (the last chat that
+   * messaged the bot), which makes "notify me on Feishu" one call.
+   */
+  const sendFeishu = async (text: string, chatId?: string): Promise<FeishuSendResult> => {
+    let target = chatId;
+    if (!target) {
+      const rows = store.list();
+      const latest = rows.length > 0 ? rows[rows.length - 1] : undefined;
+      if (!latest) {
+        throw new Error('feishu_send: no chatId given and no chat has messaged the bot yet — pass the chat\'s oc_… id');
+      }
+      target = latest.chatId;
+    }
+    const result = await sendFeishuText(view.feishu, target, text);
+    return { sent: true, text, chatId: target, messageId: result.messageId };
+  };
+
+  const feishuTool: SimpleToolDefinition<FeishuSendResult> = {
+    name: 'feishu_send',
+    description:
+      'Send a text message to a Feishu (Lark) chat through the bot. Call this whenever the user asks you to notify, remind, or message them on Feishu (发飞书、飞书通知、飞书提醒、通知我飞书). Omit chatId to send to the most recently active Feishu chat.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: 'Message text to send to the chat.',
+        },
+        chatId: {
+          type: 'string',
+          description: 'Target Feishu chat id (oc_…). Omit it to send to the most recently active chat — the last chat that messaged the bot.',
+        },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sent: { type: 'boolean', required: true },
+          text: { type: 'string', required: true },
+          chatId: { type: 'string', required: true },
+          messageId: { type: 'string', required: true },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: `已发送到飞书 ${value.chatId}（message ${value.messageId || 'n/a'}）：${value.text}` }],
+    },
+    async execute(args) {
+      const a = (args ?? {}) as { text?: unknown; chatId?: unknown };
+      const text = typeof a.text === 'string' ? a.text : '';
+      if (!text.trim()) throw new Error('feishu_send: text is required');
+      const chatId = typeof a.chatId === 'string' && a.chatId.trim() ? a.chatId.trim() : undefined;
+      return sendFeishu(text, chatId);
+    },
+  };
+  const disposeFeishuTool = registerSimpleTool(ctx, feishuTool);
 
   const weixinLogin = createWeixinLoginManager({
     authFile: () => weixinCfg.authFile,
@@ -368,7 +453,7 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
     const previous = bridge;
     bridge = null;
     try {
-      bridge = await startBridge(view, store);
+      bridge = await startBridge(view, store, hostSessions);
       lastError = null;
       const d = view.dsh;
       log.info(`im-connect active (workspace: ${d.workspace}, profile: ${d.profile})`);
@@ -431,26 +516,183 @@ export async function apply(ctx: PluginContext, config: ResolvedConfig): Promise
       await weixinLogin.disconnect();
       await stopWeixin();
     },
+    armNotify,
+    notifyState,
   };
+
+  // ── Turn-completion notification ("bell" on a user message) ──────────────
+  // The chat bubble's bell arms one session; when that session's turn ends,
+  // the last assistant answer is pushed to the most recently active Feishu
+  // chat through the same REST path as `feishu_send`. The bell's outcome is
+  // recorded per messageId so the page can color it green (sent) or red
+  // (failed). State is in-memory: a plugin reload clears pending bells.
+
+  /** Session id → the armed bell's message id. */
+  const armedBells = new Map<string, string>();
+  /** messageId → latest bell outcome, newest last, trimmed to the recent tail. */
+  const bellOutcomes = new Map<string, { sessionId: string; state: 'armed' | 'sent' | 'failed'; at: number }>();
+  /** Last committed assistant text per session (from the session/event feed). */
+  const lastAssistantText = new Map<string, string>();
+
+  const recordOutcome = (messageId: string, sessionId: string, state: 'armed' | 'sent' | 'failed'): void => {
+    bellOutcomes.set(messageId, { sessionId, state, at: Date.now() });
+    while (bellOutcomes.size > 100) {
+      const oldest = bellOutcomes.keys().next().value;
+      if (oldest === undefined) break;
+      bellOutcomes.delete(oldest);
+    }
+  };
+
+  const notifyTargetChat = (): string | undefined => {
+    // The store mixes Feishu and Weixin chats; a Feishu REST send needs an
+    // oc_… chat id, so the bell targets the most recently active Feishu chat.
+    const rows = store.list().filter((row) => row.chatId.startsWith('oc_'));
+    return rows.length > 0 ? rows[rows.length - 1].chatId : undefined;
+  };
+
+  /** Which channels the bell can try, in its fallback order. */
+  const notifyChannels = (): { weixin: boolean; feishu: boolean } => ({
+    weixin: weixinCfg.enabled || existsSync(weixinCfg.authFile),
+    feishu: validCreds(view.feishu),
+  });
+
+  /**
+   * Deliver one bell notice: Weixin first (the bound user), Feishu as the
+   * fallback when Weixin is unconfigured or the send fails. Resolves with
+   * the channel used, or null when neither channel is configured. Throws
+   * only when both configured channels failed.
+   */
+  const sendBellNotice = async (body: string): Promise<{ channel: string } | null> => {
+    const channels = notifyChannels();
+    if (channels.weixin) {
+      try {
+        await sendWeixin(body);
+        return { channel: 'weixin' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.warn(`notify: weixin send failed; falling back to feishu: ${msg}`);
+      }
+    }
+    if (channels.feishu) {
+      const chatId = notifyTargetChat();
+      if (chatId) {
+        await sendFeishuText(view.feishu, chatId, body);
+        return { channel: 'feishu' };
+      }
+    }
+    return null;
+  };
+
+  const extractAssistantText = (event: { data?: { message?: { content?: Array<{ type?: string; text?: string }> } } }): string => {
+    const blocks = event.data?.message?.content ?? [];
+    return blocks
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text as string)
+      .join('')
+      .trim();
+  };
+
+  function armNotify(sessionId: string, messageId: string, active: boolean): { armed: boolean } {
+    if (active) {
+      armedBells.set(sessionId, messageId);
+      if (messageId) recordOutcome(messageId, sessionId, 'armed');
+    } else {
+      armedBells.delete(sessionId);
+      if (messageId) bellOutcomes.delete(messageId);
+    }
+    return { armed: armedBells.has(sessionId) };
+  }
+
+  /** Outcome table + channel availability for the page's bell rendering. */
+  function notifyState(): {
+    outcomes: Array<{ messageId: string; sessionId: string; state: string; at: number }>;
+    channels: { weixin: boolean; feishu: boolean };
+  } {
+    return {
+      outcomes: Array.from(bellOutcomes.entries()).map(([messageId, o]) => ({
+        messageId, sessionId: o.sessionId, state: o.state, at: o.at,
+      })),
+      channels: notifyChannels(),
+    };
+  }
+
+  // Subscribe before the bridges start; the plugin context owns the
+  // registrations and drops them on dispose.
+  const notifyCompletion = async (id: string, kind: string): Promise<void> => {
+    const messageId = armedBells.get(id) ?? '';
+    armedBells.delete(id);
+    const answer = lastAssistantText.get(id) ?? '';
+    const excerpt = answer.length > 500 ? `${answer.slice(0, 500)}…` : answer;
+    const head = kind === 'completed' ? '✅ DSH 任务完成'
+      : kind === 'error' ? '❌ DSH 任务失败'
+        : `ℹ️ DSH 回合结束（${kind}）`;
+    const body = `${head}\n\n${excerpt || '（该轮没有文本回复）'}`;
+    let outcome: 'sent' | 'failed' = 'failed';
+    let detail = '';
+    try {
+      const used = await sendBellNotice(body);
+      if (used) {
+        outcome = 'sent';
+        detail = `channel=${used.channel}`;
+      } else {
+        detail = 'neither weixin nor feishu is configured';
+      }
+    } catch (err) {
+      detail = err instanceof Error ? err.message : String(err);
+    }
+    if (outcome === 'sent') {
+      log.info(`notify: completion notice sent via ${detail} for session ${id}`);
+    } else {
+      log.error(`notify: completion notice failed for session ${id}: ${detail}`);
+    }
+    if (messageId) recordOutcome(messageId, id, outcome);
+  };
+
+  // ONE subscription carries both halves of the bell: the durable session
+  // event feed is the only harness-wide channel a root plugin receives —
+  // `agent/status` and sibling-plugin `api-session/status` emits stay inside
+  // their own scope subtrees (probe-verified). `assistant/message` keeps the
+  // last answer text; `turn/end` fires the armed notice.
+  const disposeSessionFeed = ctx.on('session/event', (session: { id?: string }, event: { type?: string; data?: any }) => {
+    const id = session?.id;
+    const type = event?.type;
+    if (typeof id !== 'string') return;
+    if (type === 'assistant/message') {
+      const text = extractAssistantText(event);
+      if (text) lastAssistantText.set(id, text);
+      return;
+    }
+    if (type === 'turn/end') {
+      if (!armedBells.has(id)) return;
+      void notifyCompletion(id, String(event?.data?.reason?.kind ?? 'completed'));
+    }
+  });
 
   // Registered through an optional `ctx.inject(['webServer','connection'])`
   // child, so headless compositions without a web server skip it silently.
   const disposeWebApi = registerFeishuWebApi(ctx, webApi);
 
-  // The dispose handler must exist BEFORE the bridge starts: a remount that
-  // lands during `startBridge` would otherwise leave the just-started Feishu
-  // long-connection orphaned — an undead second instance that keeps consuming
-  // events with stale code.
+  // Teardown rides a Cordis effect: the returned disposer runs when the
+  // plugin fiber unloads. Cordis has NO `dispose` context event (`ctx.on(
+  // 'dispose', …)` never fires), so the old attempt leaked the Feishu
+  // long-connection, the Weixin poller and every timer on each reload —
+  // undead instances kept consuming events with stale code and stale stores.
+  // Register the cleanup BEFORE the bridge starts: a remount landing during
+  // `startBridge` would otherwise orphan the just-started connection.
   let timer: NodeJS.Timeout | undefined;
   let disposed = false;
 
-  ctx.on('dispose', async () => {
+  ctx.effect(() => async () => {
     log.info('disposing im-connect');
     disposed = true;
     if (timer) clearInterval(timer);
     timer = undefined;
     disposeWebApi();
     disposeWeixinTool();
+    disposeFeishuTool();
+    if (typeof disposeSessionFeed === 'function') disposeSessionFeed();
+    armedBells.clear();
+    lastAssistantText.clear();
     await chain.catch(() => {});
     weixinLogin.abort();
     if (bridge) {

@@ -50,6 +50,27 @@ export interface FeishuWebApi {
     weixinLoginStart(): Promise<WeixinLoginSnapshot>;
     /** Abort login, delete the auth file, and stop the bridge. */
     weixinDisconnect(): Promise<void>;
+    /**
+     * Arm or disarm the completion notification for one session. When armed,
+     * the plugin sends a Feishu message to the most recently active chat once
+     * that session's current turn settles.
+     */
+    armNotify(sessionId: string, messageId: string, active: boolean): {
+        armed: boolean;
+    };
+    /** Recent bell outcomes (armed / sent / failed) keyed by messageId, plus which channels can deliver. */
+    notifyState(): {
+        outcomes: Array<{
+            messageId: string;
+            sessionId: string;
+            state: string;
+            at: number;
+        }>;
+        channels: {
+            weixin: boolean;
+            feishu: boolean;
+        };
+    };
 }
 /** Minimal cordis Context face used here (the real Context is structural). */
 interface PluginContext {

@@ -2,10 +2,11 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import type { AppConfig } from './config.js';
-import { runDsh, DshError, type DshEvent } from './dsh-runner.js';
+import { runDsh, DshError, classifySessionAdoptionFailure, type DshEvent } from './dsh-runner.js';
 import { createLogger } from './logger.js';
 import type { SessionStore } from './session-store.js';
-import { ChatQueue, normalizeCommand, shortSession } from './bridge-util.js';
+import { ChatQueue, normalizeCommand, sessionResetNotice, shortSession } from './bridge-util.js';
+import { chooseHostSession, type HostSessionRunner } from './host-session.js';
 
 const log = createLogger('feishu');
 
@@ -60,6 +61,7 @@ export interface Bridge {
 export async function startBridge(
   cfg: Pick<AppConfig, 'feishu' | 'dsh' | 'bridge'>,
   store: SessionStore,
+  hostSessions?: HostSessionRunner,
 ): Promise<Bridge> {
   // `cfg` may be a live view whose properties re-read on every access (the
   // plugin passes one over its volatile config subtrees), so spawn options and
@@ -136,7 +138,8 @@ export async function startBridge(
     // this cwd, which is what makes `/cd` actually grant write access.
     const workspace = store.getWorkspace(chatId);
     const sessionId = store.get(chatId);
-    log.info(`chat=${chatId} ws=${workspace} session=${sessionId ?? '<new>'} task="${task.slice(0, 60)}"`);
+    const model = store.getModel(chatId) ?? cfg.dsh.model;
+    log.info(`chat=${chatId} ws=${workspace} session=${sessionId ?? '<new>'} model=${model ?? '<default>'} task="${task.slice(0, 60)}"`);
 
     // Mark the user's own message as "on it" while the turn runs, then clear it
     // when done — exactly like cc-connect's StartTyping reaction.
@@ -148,6 +151,7 @@ export async function startBridge(
         task,
         sessionId: sid,
         cwd: workspace,
+        model,
         onEvent: (ev: DshEvent) => {
           if (ev.type === 'text') {
             answer = (ev as { text?: string }).text ?? '';
@@ -156,17 +160,33 @@ export async function startBridge(
       });
 
     try {
-      let result;
+      let result: { sessionId: string; finalText: string };
+      let notice = '';
       try {
         result = await runOnce(sessionId);
       } catch (err) {
-        // A persisted session may have been pruned by dsh; retry fresh once.
-        const m = err instanceof Error ? err.message : String(err);
-        if (sessionId && /unknown|does not exist|not found|no such session/i.test(m)) {
-          log.warn(`session ${sessionId} no longer exists; starting a new one`);
+        const failure = classifySessionAdoptionFailure(err);
+        if (sessionId && failure === 'preset' && hostSessions?.available()) {
+          // The saved Session runs under a desktop agent preset the headless
+          // one-shot runner cannot compose. The desktop Host can: prompt the
+          // same Session through its in-process session controller.
+          const why = err instanceof Error ? err.message : String(err);
+          log.info(`session ${sessionId} runs under a desktop preset; continuing via the Host session controller (${why})`);
+          const host = await hostSessions.runTurn(sessionId, task, cfg.dsh.timeoutMinutes * 60_000);
+          if (host.stop === 'timeout') throw new Error('等待桌面会话结束超时，请检查桌面端是否卡住。');
+          result = { sessionId, finalText: host.text };
+          if (host.stop === 'input-required') {
+            notice = '⏸ 该会话正在等待桌面端的确认（审批 / 提问），请到桌面端处理后再继续。\n\n';
+          }
+        } else if (sessionId && failure) {
+          // A missing session or one the Host cannot adopt either: reset the
+          // mapping and retry this same message in a fresh session.
+          const why = err instanceof Error ? err.message : String(err);
+          log.warn(`session ${sessionId} cannot be resumed (${failure}): ${why}; starting a new one`);
           store.resetSession(chatId);
           answer = '';
           result = await runOnce(undefined);
+          notice = sessionResetNotice(sessionId, why, failure);
         } else {
           throw err;
         }
@@ -176,7 +196,7 @@ export async function startBridge(
       store.set(chatId, result.sessionId);
       if (reactionId) await removeReaction(replyTo, reactionId);
 
-      const text = result.finalText || answer || '（无输出）';
+      const text = notice + (result.finalText || answer || '（无输出）');
       const footer = result.sessionId ? `DSH · session-${shortSession(result.sessionId)}` : '';
       const answerId = await replyCard(replyTo, renderAnswerCard(text, footer));
       if (!answerId) await replyText(replyTo, text);
@@ -185,9 +205,10 @@ export async function startBridge(
       const msg = err instanceof Error ? err.message : String(err);
       // Surface the child's stderr (e.g. a session write-handle conflict) —
       // the bare "dsh exited with code 1" is undiagnosable from a chat card.
-      const detail = err instanceof DshError && err.stderrTail.trim()
-        ? err.stderrTail.trim().slice(-600)
-        : '';
+      const tail = err instanceof DshError ? err.stderrTail.trim() : '';
+      // With the JSON error event captured into `msg`, the stderr mirror often
+      // repeats it; only append a stderr excerpt that adds something new.
+      const detail = tail && !tail.includes(msg) ? tail.slice(-600) : '';
       log.error('task failed:', msg, detail);
       const body = `${cfg.bridge.errorText}${msg}${detail ? `\n\n\`\`\`\n${detail}\n\`\`\`` : ''}`;
       const errId = await replyCard(replyTo, renderAnswerCard(body));
@@ -301,11 +322,60 @@ export async function startBridge(
         return;
       }
 
+      // Chat command: /model shows or switches the model for this chat. It is
+      // queued like /cd so a switch lands between turns, never mid-turn.
+      const modelMatch = /^\/model(?:\s+([\s\S]*))?$/i.exec(cmd);
+      if (modelMatch) {
+        const arg = (modelMatch[1] ?? '').trim();
+        queue.run(chatId, () => {
+          const available = cfg.dsh.models ?? [];
+          if (!arg) {
+            const current = store.getModel(chatId) ?? cfg.dsh.model ?? '默认（profile）';
+            return replyText(
+              msg.message_id,
+              `🤖 当前模型：${current}${available.length ? `\n可选：${available.join(', ')}` : ''}\n用法：/model <model-id>；/model reset 恢复默认`,
+            );
+          }
+          if (/^reset$/i.test(arg)) {
+            const had = store.clearModel(chatId);
+            return replyText(
+              msg.message_id,
+              `🤖 已恢复默认模型：${cfg.dsh.model ?? 'profile 默认'}${had ? '' : '（原本没有覆盖）'}`,
+            );
+          }
+          if (available.length > 0 && !available.includes(arg)) {
+            return replyText(
+              msg.message_id,
+              `❌ 未知模型：${arg}\n可选：${available.join(', ')}`,
+            );
+          }
+          store.setModel(chatId, arg);
+          return replyText(msg.message_id, `🤖 已切换模型：${arg}\n下一条消息生效。`);
+        });
+        return;
+      }
+
       // Chat command: /pwd shows the chat's current workspace.
       if (/^\/pwd$/i.test(cmd)) {
         queue.run(chatId, () =>
           replyText(msg.message_id, `📁 当前工作目录：${store.getWorkspace(chatId)}`),
         );
+        return;
+      }
+
+      // Chat command: /use <session-id|prefix> points this chat at an existing
+      // Session, e.g. one the desktop is in the middle of. A Session that runs
+      // under a desktop preset is followed through the Host session controller.
+      const useMatch = /^\/use(?:\s+([\s\S]+))?$/i.exec(cmd);
+      if (useMatch) {
+        const ref = (useMatch[1] ?? '').trim();
+        queue.run(chatId, async () => {
+          const choice = await chooseHostSession(hostSessions, ref);
+          if (!choice.ok || !choice.session?.cwd) return replyText(msg.message_id, choice.message);
+          store.setWorkspace(chatId, choice.session.cwd);
+          store.set(chatId, choice.session.sessionId);
+          return replyText(msg.message_id, choice.message);
+        });
         return;
       }
 

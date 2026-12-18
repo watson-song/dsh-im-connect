@@ -17,6 +17,15 @@ to the chat.
   sends survive a bridge restart; the token still expires after roughly a day
   without an inbound message. A rejected send surfaces the iLink error instead
   of reporting success.
+- Agent tool `feishu_send`: any session can push a text message to a Feishu
+  chat through the bot's REST API — independent of the long connection, so it
+  works whenever the credentials are valid. A missing `chatId` targets the
+  most recently active chat (the last chat that messaged the bot).
+- Notification bell on any user message (the web chat's message action row):
+  arming it pushes the turn's final answer to the most recently active Feishu
+  chat once the session's agent goes idle — page may be closed. State is
+  in-memory (a plugin reload clears pending bells); the notice needs at least
+  one chat to have messaged the bot.
 
 ## How it runs
 

@@ -5,6 +5,8 @@ export interface SessionRow {
     /** Effective workspace (absolute path) the chat is currently anchored to. */
     workspace: string;
     updatedAt: number;
+    /** Per-chat model override, when the user selected one with `/model`. */
+    model?: string;
 }
 /**
  * Persists the mapping from a Feishu chat_id to a dsh sessionId so that
@@ -26,6 +28,12 @@ export declare class SessionStore {
     /** Session id for the chat's CURRENT workspace (undefined = start fresh). */
     get(chatId: string): string | undefined;
     set(chatId: string, sessionId: string): void;
+    /** Model override for the chat, if the user selected one. */
+    getModel(chatId: string): string | undefined;
+    /** Persist a per-chat model override; the next turn uses it. */
+    setModel(chatId: string, model: string): void;
+    /** Drop the per-chat override; returns whether one existed. */
+    clearModel(chatId: string): boolean;
     /** Effective workspace a chat is anchored to (absolute path). */
     getWorkspace(chatId: string): string;
     /**

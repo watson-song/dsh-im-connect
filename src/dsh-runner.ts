@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DshConfig } from './config.js';
 import { createLogger } from './logger.js';
@@ -17,18 +19,6 @@ const log = createLogger('dsh');
 const CREDENTIALS_PATCH = fileURLToPath(
   new URL('../headless-credentials.yml', import.meta.url),
 );
-
-// [DEBUG-feishu-exit1] temporary trace of every spawned dsh child; the
-// desktop process's stderr is unreachable, so exits land in a file instead.
-// Remove together with the fix that supersedes it.
-const TRACE_FILE = '/tmp/dsh-bridge-debug.log';
-function trace(line: string): void {
-  try {
-    appendFileSync(TRACE_FILE, `${new Date().toISOString()} ${line}\n`);
-  } catch {
-    /* best effort */
-  }
-}
 
 /** Events emitted by `dsh --profile headless --json` on stdout (NDJSON). */
 export type DshEvent =
@@ -65,6 +55,8 @@ export interface RunDshOptions {
   sessionId?: string;
   /** Per-call working directory override (the sandbox writable root follows it). */
   cwd?: string;
+  /** Per-call model id; overrides `cfg.model` for this run. */
+  model?: string;
   /** Called for every parsed event as it streams in. */
   onEvent?: (event: DshEvent) => void;
 }
@@ -87,6 +79,45 @@ export class DshError extends Error {
 }
 
 /**
+ * Why dsh refused a saved session id before the task could start.
+ * - `missing`: the session was pruned / unknown; retrying without the id is
+ *   the right move.
+ * - `preset`: the session runs under a desktop agent preset this headless
+ *   profile does not compose. The desktop Host can still continue it through
+ *   its in-process session controller.
+ * - `incompatible`: any other Session the one-shot runner may not adopt
+ *   (subagent child, cwd conflict, …); the chat needs a fresh session.
+ */
+export type SessionAdoptionFailure = 'missing' | 'preset' | 'incompatible';
+
+/**
+ * Headless's messages for a session it may not adopt. Each is terminal for
+ * the saved session id in this run: the caller resets the chat's id and
+ * retries the task without `--session-id`.
+ */
+const PRESET_REJECTED =
+  /runs under agent preset "[^"]+", which the one-shot runner does not compose/;
+const ADOPTION_REJECTED =
+  /is a subagent session and cannot be driven directly|recorded no working directory, so it cannot be adopted|was recorded in "[^"]*", not in |was observed without its agent preset projection, so it cannot be adopted|is live in this process, so the one-shot runner cannot own an exclusive run interval/;
+
+/**
+ * Classify a failed run as a rejected saved session id.
+ *
+ * dsh reports the reason as a JSON `error` event on stdout (captured into the
+ * DshError message) and mirrors it to stderr, so both are checked. Ordinary
+ * task failures (provider errors, tool failures) are not adoption failures and
+ * return null — their saved session stays valid.
+ */
+export function classifySessionAdoptionFailure(err: unknown): SessionAdoptionFailure | null {
+  if (!(err instanceof DshError)) return null;
+  const text = `${err.message}\n${err.stderrTail}`;
+  if (/session "[^"]+" does not exist\b/.test(text)) return 'missing';
+  if (PRESET_REJECTED.test(text)) return 'preset';
+  if (ADOPTION_REJECTED.test(text)) return 'incompatible';
+  return null;
+}
+
+/**
  * Run one dsh headless task and resolve with the final answer.
  *
  * `dsh --profile headless` answers exactly one task per process, so the bridge
@@ -100,6 +131,29 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
   // hardcode.
   if (existsSync(CREDENTIALS_PATCH)) args.push('--patch', CREDENTIALS_PATCH);
   if (cfg.patchFile) args.push('--patch', cfg.patchFile);
+
+  // Per-chat /model selection becomes a last overlay on `agent-default-model`.
+  // It is created per run and removed when the child settles, so a model switch
+  // never edits the user's profile patch on disk.
+  let modelPatchDir: string | undefined;
+  const selectedModel = opts.model ?? cfg.model;
+  if (selectedModel) {
+    modelPatchDir = mkdtempSync(join(tmpdir(), 'dsh-im-model-'));
+    const modelPatch = join(modelPatchDir, 'model.yml');
+    writeFileSync(
+      modelPatch,
+      [
+        '- id: agent-default-model',
+        '  config:',
+        `    provider: ${JSON.stringify(cfg.modelProvider ?? 'sf-llm')}`,
+        `    model: ${JSON.stringify(selectedModel)}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    args.push('--patch', modelPatch);
+  }
+
   args.push('--json');
   if (opts.sessionId) args.push('--session-id', opts.sessionId);
   if (cfg.permissionMode) args.push('--permission-mode', cfg.permissionMode);
@@ -127,8 +181,6 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
   }
 
   return new Promise<RunDshResult>((resolve, reject) => {
-    // [DEBUG-feishu-exit1] argv minus the task text.
-    trace(`spawn resume=${Boolean(opts.sessionId)} args=${JSON.stringify(args.slice(0, -1))}`);
     const child = spawn(cfg.binPath, args, {
       cwd: opts.cwd ?? cfg.workspace,
       env,
@@ -139,26 +191,47 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
     let stderrTail = '';
     let sessionId = opts.sessionId ?? '';
     let final: RunDshResult | null = null;
+    /** Last JSON `{"type":"error","message"}` line — the structured failure reason. */
+    let runError = '';
     let settled = false;
 
+    // Idle (inactivity) timeout — NOT total wall-clock time. `timeoutMinutes`
+    // bounds how long the child may go WITHOUT emitting any output; every
+    // stdout/stderr chunk re-arms the window. A task that is actively thinking
+    // or working keeps producing events, so it is never killed no matter how
+    // long it runs — only a child that has genuinely gone silent for the whole
+    // window is. A total-time timer would wrongly kill a task that spent its
+    // entire budget thinking and then started working.
     const timeoutMs = cfg.timeoutMinutes > 0 ? cfg.timeoutMinutes * 60_000 : 0;
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            if (settled) return;
-            log.warn(`task timed out after ${cfg.timeoutMinutes}m; killing dsh`);
-            child.kill('SIGKILL');
-          }, timeoutMs)
-        : null;
+    let timer: NodeJS.Timeout | undefined;
+    const armIdleTimer = () => {
+      if (timeoutMs <= 0) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (settled) return;
+        log.warn(`task idle for ${cfg.timeoutMinutes}m (no output); killing dsh`);
+        child.kill('SIGKILL');
+      }, timeoutMs);
+    };
+    armIdleTimer();
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (modelPatchDir) {
+        try {
+          rmSync(modelPatchDir, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+        modelPatchDir = undefined;
+      }
       fn();
     };
 
     child.stdout.on('data', (chunk: Buffer) => {
+      armIdleTimer(); // any output counts as activity
       stdoutBuf += chunk.toString('utf8');
       // Process complete lines only; keep any partial tail buffered.
       let idx: number;
@@ -181,6 +254,9 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
           sessionId = f.sessionId || sessionId;
           final = { sessionId, finalText: f.text ?? '', reason: f.reason ?? {} };
         }
+        if (ev.type === 'error' && typeof (ev as any).message === 'string') {
+          runError = (ev as any).message;
+        }
         try {
           opts.onEvent?.(ev);
         } catch (err) {
@@ -190,13 +266,13 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
+      armIdleTimer(); // stderr activity also re-arms the idle window
       const s = chunk.toString('utf8');
       stderrTail = (stderrTail + s).slice(-4000);
       log.debug('stderr:', s.trimEnd());
     });
 
     child.on('error', (err) => {
-      trace(`spawn-error ${err.message}`);
       finish(() => reject(new DshError(`failed to spawn dsh: ${err.message}`, null, stderrTail)));
     });
 
@@ -211,17 +287,22 @@ export function runDsh(cfg: DshConfig, opts: RunDshOptions): Promise<RunDshResul
               const f = ev as Extract<DshEvent, { type: 'final' }>;
               final = { sessionId: f.sessionId || sessionId, finalText: f.text ?? '', reason: f.reason ?? {} };
             }
+            if (ev.type === 'error' && typeof (ev as any).message === 'string') {
+              runError = (ev as any).message;
+            }
           } catch {
             /* ignore */
           }
         }
-        // [DEBUG-feishu-exit1]
-        trace(`exit=${code} final=${final ? 'yes' : 'no'} stderr=${JSON.stringify(stderrTail.slice(-800))} stdoutTail=${JSON.stringify(stdoutBuf.trim().slice(-300))}`);
         if (final) {
           resolve(final);
           return;
         }
-        const reason = code === 0 ? 'dsh exited without a final event' : `dsh exited with code ${code}`;
+        // Prefer dsh's structured error message (e.g. a rejected session id)
+        // over the generic exit code, so callers can act on the actual reason.
+        const reason =
+          runError ||
+          (code === 0 ? 'dsh exited without a final event' : `dsh exited with code ${code}`);
         // The stderr tail is the only diagnosis surface for boot failures
         // (e.g. a session write-handle conflict) — log it at error level, not
         // just the debug stream.

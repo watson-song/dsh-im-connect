@@ -4,10 +4,11 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import QRCode from 'qrcode';
 import type { BridgeConfig, DshConfig, WeixinConfig } from './config.js';
-import { runDsh, DshError, type DshEvent } from './dsh-runner.js';
+import { runDsh, DshError, classifySessionAdoptionFailure, type DshEvent } from './dsh-runner.js';
 import { createLogger } from './logger.js';
 import type { SessionStore } from './session-store.js';
-import { ChatQueue, normalizeCommand, shortSession } from './bridge-util.js';
+import { ChatQueue, normalizeCommand, sessionResetNotice, shortSession } from './bridge-util.js';
+import { chooseHostSession, type HostSessionRunner } from './host-session.js';
 
 const log = createLogger('weixin');
 
@@ -119,6 +120,10 @@ export class WeixinSendError extends Error {
     message: string,
     readonly code: 'context-token' | 'send-failed',
     readonly ret?: number,
+    /** Chunks delivered before the failure; > 0 means the recipient got a partial message. */
+    readonly sentChunks = 0,
+    /** Total chunks this text was split into. */
+    readonly totalChunks = 0,
   ) {
     super(message);
     this.name = 'WeixinSendError';
@@ -465,9 +470,44 @@ function extractText(items: unknown): string {
   return parts.join('').trim();
 }
 
+/** Collapse whitespace and clip a one-line summary for the chat progress feed. */
+function clip(s: string, n = 120): string {
+  const one = s.replace(/\s+/g, ' ').trim();
+  return one.length > n ? `${one.slice(0, n)}…` : one;
+}
+
+/** Emoji for a tool name, for at-a-glance progress. */
+function toolIcon(tool: string): string {
+  const t = tool.toLowerCase();
+  if (/bash|shell|exec|terminal|pwsh|powershell/.test(t)) return '🖥️';
+  if (/read|cat/.test(t)) return '📖';
+  if (/write|edit|create|patch/.test(t)) return '✏️';
+  if (/grep|search|glob|find|list|\brg\b/.test(t)) return '🔎';
+  if (/web|fetch|http|browser/.test(t)) return '🌐';
+  if (/todo|plan/.test(t)) return '📝';
+  return '🔧';
+}
+
+/** `{ tool, input }` tool_call event → a single short progress line for the chat. */
+function formatToolCall(ev: { tool?: string; input?: unknown }): string {
+  const tool = typeof ev.tool === 'string' && ev.tool ? ev.tool : 'tool';
+  const input = (ev.input && typeof ev.input === 'object' ? ev.input : {}) as Record<string, unknown>;
+  const str = (k: string): string | undefined =>
+    typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string) : undefined;
+  const pattern = str('pattern');
+  const detail =
+    str('command') ??
+    str('description') ??
+    str('path') ?? str('file_path') ?? str('filePath') ??
+    (pattern ? `/${pattern}/` : undefined) ??
+    (Object.keys(input).length ? JSON.stringify(input) : '');
+  return detail ? `${toolIcon(tool)} ${tool}: ${clip(detail)}` : `${toolIcon(tool)} ${tool}`;
+}
+
 export async function startWeixinBridge(
   cfg: { dsh: DshConfig; bridge: BridgeConfig; weixin: WeixinConfig },
   store: SessionStore,
+  hostSessions?: HostSessionRunner,
 ): Promise<WeixinBridge> {
   const auth = loadWeixinAuth(cfg.weixin.authFile);
   const base = (auth.baseUrl || cfg.weixin.baseUrl || DEFAULT_WEIXIN_BASE_URL).replace(/\/+$/, '');
@@ -489,40 +529,77 @@ export async function startWeixinBridge(
       signal,
     });
 
+  /**
+   * iLink answers `ret=-2, prepare failed` both for a stale `context_token`
+   * and for rapid consecutive sends (a chunked answer used to fire all chunks
+   * back-to-back). A short pause plus one retry separates a burst throttle
+   * from a genuinely dead token. Earlier chunks may already be visible to the
+   * recipient, so errors carry `sentChunks`/`totalChunks` instead of claiming
+   * that the whole message failed.
+   */
+  const CHUNK_GAP_MS = 600;
   const sendText = async (target: ReplyTarget, text: string, strict = false): Promise<void> => {
-    for (const chunk of splitText(text)) {
+    const chunks = splitText(text);
+    let sent = 0;
+    for (let index = 0; index < chunks.length; index++) {
+      const chunk = chunks[index];
+      if (index > 0) await sleep(CHUNK_GAP_MS);
       try {
-        const res = await api<SendMessageResponse>('/ilink/bot/sendmessage', {
-          msg: {
-            from_user_id: '',
-            to_user_id: target.to,
-            client_id: randomUUID(),
-            message_type: 2,
-            message_state: 2,
-            context_token: target.contextToken ?? '',
-            item_list: [{ type: 1, text_item: { text: chunk } }],
-          },
-        });
-        const failure = sendFailure(res);
+        let res: SendMessageResponse | undefined;
+        let failure: { ret: number; errmsg: string } | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await sleep(1200);
+          res = await api<SendMessageResponse>('/ilink/bot/sendmessage', {
+            msg: {
+              from_user_id: '',
+              to_user_id: target.to,
+              client_id: randomUUID(),
+              message_type: 2,
+              message_state: 2,
+              context_token: target.contextToken ?? '',
+              item_list: [{ type: 1, text_item: { text: chunk } }],
+            },
+          });
+          failure = sendFailure(res);
+          if (!failure) break;
+          if (attempt === 0 && failure.ret === -2 && /prepare failed/i.test(failure.errmsg)) {
+            log.warn(`sendmessage chunk ${index + 1}/${chunks.length} ret=-2 (prepare failed); retrying once after a pause`);
+            continue;
+          }
+          break;
+        }
         if (failure) {
-          const detail = `sendmessage ret=${failure.ret}${failure.errmsg ? ` (${failure.errmsg})` : ''}`;
-          log.error(detail);
+          const detail = `sendmessage chunk ${index + 1}/${chunks.length} ret=${failure.ret}${failure.errmsg ? ` (${failure.errmsg})` : ''}`;
+          log.error(`${detail} (sent ${sent}/${chunks.length})`);
           if (failure.ret === -2 && /prepare failed/i.test(failure.errmsg)) {
             if (strict) {
               throw new WeixinSendError(
-                '微信拒绝了这条消息：会话令牌缺失或已过期（ret=-2, prepare failed）。' +
-                  '请先在微信里给 bot 发一条消息激活会话，再重试。',
+                sent > 0
+                  ? `已发出前 ${sent}/${chunks.length} 段，第 ${index + 1} 段被微信拒绝（ret=-2, prepare failed）。` +
+                    '这可能是连续发送触发了限流，也可能会话令牌已过期；请先核对微信里已收到的内容，' +
+                    '不要整条重发。稍后再试剩余部分；如仍失败，请先在微信里给 bot 发一条消息激活会话。'
+                  : '微信拒绝了这条消息：会话令牌缺失或已过期（ret=-2, prepare failed）。' +
+                    '请先在微信里给 bot 发一条消息激活会话，再重试。',
                 'context-token',
                 failure.ret,
+                sent,
+                chunks.length,
               );
             }
             break; // reply path: the chat is simply not reachable right now
           }
           if (strict) {
-            throw new WeixinSendError(`微信发送失败：${detail}`, 'send-failed', failure.ret);
+            throw new WeixinSendError(
+              `微信发送失败${sent > 0 ? `（前 ${sent}/${chunks.length} 段已发出）` : ''}：${detail}`,
+              'send-failed',
+              failure.ret,
+              sent,
+              chunks.length,
+            );
           }
           break; // don't hammer the backend across chunks
         }
+        sent++;
       } catch (err) {
         if (err instanceof WeixinSendError) throw err;
         log.error('sendmessage failed:', err instanceof Error ? err.message : err);
@@ -570,45 +647,134 @@ export async function startWeixinBridge(
   const handleTask = async (chatId: string, target: ReplyTarget, task: string): Promise<void> => {
     const workspace = store.getWorkspace(chatId);
     const sessionId = store.get(chatId);
-    log.info(`chat=${chatId} ws=${workspace} session=${sessionId ?? '<new>'} task="${task.slice(0, 60)}"`);
+    const model = store.getModel(chatId) ?? cfg.dsh.model;
+    log.info(`chat=${chatId} ws=${workspace} session=${sessionId ?? '<new>'} model=${model ?? '<default>'} task="${task.slice(0, 60)}"`);
 
     await setTyping(target, true);
+
+    // WeChat cannot edit messages, so token-level streaming would just flood the
+    // chat — exactly why cc-connect's stream_preview excludes WeChat. Instead we
+    // surface discrete one-shot events (chiefly tool calls) as short messages, so
+    // a long turn visibly keeps working instead of looking hung. Bursts coalesce
+    // into at most ~one message per throttle window. The authoritative answer
+    // still arrives once, at the end.
     let answer = '';
+    const throttleMs = Math.max(cfg.bridge.streamThrottleMs, 800);
+
+    let pending = '';
+    let lastSent = 0;
+    let flushing = false;
+    let progressOn = true;
+    let flushTimer: NodeJS.Timeout | undefined;
+    let inflight: Promise<void> = Promise.resolve();
+
+    const scheduleFlush = (): void => {
+      if (flushTimer || !progressOn) return;
+      const wait = Math.max(0, throttleMs - (Date.now() - lastSent));
+      flushTimer = setTimeout(flush, wait);
+    };
+    function flush(): void {
+      flushTimer = undefined;
+      if (!progressOn || flushing || !pending) return;
+      const chunk = pending;
+      pending = '';
+      flushing = true;
+      inflight = sendText(target, chunk, true)
+        .then(() => { lastSent = Date.now(); })
+        .catch((err: unknown) => {
+          // Progress is best-effort; a rejected send (e.g. an expired context
+          // token) disables live output for the rest of the turn instead of
+          // hammering the backend on every throttle tick.
+          progressOn = false;
+          log.debug('live progress send failed; disabling:', err instanceof Error ? err.message : err);
+        })
+        .finally(() => {
+          flushing = false;
+          if (pending && progressOn) scheduleFlush();
+        });
+    }
+    const stopProgress = async (): Promise<void> => {
+      progressOn = false;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      await inflight.catch(() => {});
+    };
+
     const runOnce = (sid: string | undefined) =>
       runDsh(cfg.dsh, {
         task,
         sessionId: sid,
         cwd: workspace,
+        model,
         onEvent: (ev: DshEvent) => {
-          if (ev.type === 'text') answer = (ev as { text?: string }).text ?? '';
+          // `text` is a cumulative full-answer snapshot; keep the latest as a
+          // fallback for the final message. Nothing is streamed from it.
+          if (ev.type === 'text') {
+            answer = (ev as { text?: string }).text ?? '';
+          } else if (ev.type === 'tool_call') {
+            const line = formatToolCall(ev as { tool?: string; input?: unknown });
+            if (line) {
+              pending += (pending ? '\n' : '') + line;
+              scheduleFlush();
+            }
+          } else if (ev.type === 'tool_result') {
+            const e = ev as { status?: string };
+            if (typeof e.status === 'string' && /error|fail|denied|abort|timeout/i.test(e.status)) {
+              pending += (pending ? '\n' : '') + `❌ 工具失败（${e.status}）`;
+              scheduleFlush();
+            }
+          }
         },
       });
 
     try {
-      let result;
+      let result: { sessionId: string; finalText: string };
+      let notice = '';
       try {
         result = await runOnce(sessionId);
       } catch (err) {
-        const m = err instanceof Error ? err.message : String(err);
-        if (sessionId && /unknown|does not exist|not found|no such session/i.test(m)) {
-          log.warn(`session ${sessionId} no longer exists; starting a new one`);
+        const failure = classifySessionAdoptionFailure(err);
+        if (sessionId && failure === 'preset' && hostSessions?.available()) {
+          // The saved Session runs under a desktop agent preset the headless
+          // one-shot runner cannot compose. Prompt the same Session through
+          // the desktop Host's in-process session controller instead.
+          const why = err instanceof Error ? err.message : String(err);
+          log.info(`session ${sessionId} runs under a desktop preset; continuing via the Host session controller (${why})`);
+          const host = await hostSessions.runTurn(sessionId, task, cfg.dsh.timeoutMinutes * 60_000);
+          if (host.stop === 'timeout') throw new Error('等待桌面会话结束超时，请检查桌面端是否卡住。');
+          result = { sessionId, finalText: host.text };
+          if (host.stop === 'input-required') {
+            notice = '⏸ 该会话正在等待桌面端的确认（审批 / 提问），请到桌面端处理后再继续。\n\n';
+          }
+        } else if (sessionId && failure) {
+          // A missing session or one the Host cannot adopt either: reset the
+          // chat's id and retry this message once in a fresh session.
+          const why = err instanceof Error ? err.message : String(err);
+          log.warn(`session ${sessionId} cannot be resumed (${failure}): ${why}; starting a new one`);
           store.resetSession(chatId);
           answer = '';
+          pending = '';
           result = await runOnce(undefined);
+          notice = sessionResetNotice(sessionId, why, failure);
         } else {
           throw err;
         }
       }
 
+      await stopProgress();
       store.set(chatId, result.sessionId);
       await setTyping(target, false);
-      const text = result.finalText || answer || '（无输出）';
+      const text = notice + (result.finalText || answer || '（无输出）');
       const footer = result.sessionId ? `\n\n— DSH · session-${shortSession(result.sessionId)}` : '';
       await sendText(target, text + footer);
     } catch (err) {
+      await stopProgress();
       await setTyping(target, false);
       const msg = err instanceof Error ? err.message : String(err);
-      const detail = err instanceof DshError && err.stderrTail.trim() ? err.stderrTail.trim().slice(-600) : '';
+      const tail = err instanceof DshError ? err.stderrTail.trim() : '';
+      const detail = tail && !tail.includes(msg) ? tail.slice(-600) : '';
       log.error('task failed:', msg, detail);
       await sendText(target, `${cfg.bridge.errorText}${msg}${detail ? `\n\n${detail}` : ''}`);
     }
@@ -645,8 +811,39 @@ export async function startWeixinBridge(
         : `📁 已切换工作目录到：${dest}\n下一条消息将在该目录开启新会话。`);
     }
 
+    const modelMatch = /^\/model(?:\s+([\s\S]*))?$/i.exec(cmd);
+    if (modelMatch) {
+      const arg = (modelMatch[1] ?? '').trim();
+      const available = cfg.dsh.models ?? [];
+      if (!arg) {
+        const current = store.getModel(chatId) ?? cfg.dsh.model ?? '默认（profile）';
+        return sendText(target, `🤖 当前模型：${current}${available.length ? `\n可选：${available.join(', ')}` : ''}\n用法：/model <model-id>；/model reset 恢复默认`);
+      }
+      if (/^reset$/i.test(arg)) {
+        const had = store.clearModel(chatId);
+        return sendText(target, `🤖 已恢复默认模型：${cfg.dsh.model ?? 'profile 默认'}${had ? '' : '（原本没有覆盖）'}`);
+      }
+      if (available.length > 0 && !available.includes(arg)) {
+        return sendText(target, `❌ 未知模型：${arg}\n可选：${available.join(', ')}`);
+      }
+      store.setModel(chatId, arg);
+      return sendText(target, `🤖 已切换模型：${arg}\n下一条消息生效。`);
+    }
+
     if (/^\/pwd$/i.test(cmd)) {
       return sendText(target, `📁 当前工作目录：${store.getWorkspace(chatId)}`);
+    }
+
+    const useMatch = /^\/use(?:\s+([\s\S]+))?$/i.exec(cmd);
+    if (useMatch) {
+      const ref = (useMatch[1] ?? '').trim();
+      return (async () => {
+        const choice = await chooseHostSession(hostSessions, ref);
+        if (!choice.ok || !choice.session?.cwd) return sendText(target, choice.message);
+        store.setWorkspace(chatId, choice.session.cwd);
+        store.set(chatId, choice.session.sessionId);
+        await sendText(target, choice.message);
+      })();
     }
 
     return handleTask(chatId, target, text);
@@ -738,10 +935,12 @@ export async function startWeixinBridge(
     try {
       await sendText({ to, contextToken: token }, text, true);
     } catch (err) {
-      if (err instanceof WeixinSendError && err.code === 'context-token') {
+      if (err instanceof WeixinSendError && err.code === 'context-token' && err.sentChunks === 0) {
         // The token is single-conversation and expires: drop it so the next
         // attempt reports the accurate "waiting for an inbound message" state
-        // instead of replaying a dead token.
+        // instead of replaying a dead token. A partial delivery is excluded:
+        // chunks already accepted prove the token worked, so a later -2 is
+        // more likely a burst throttle and must not discard a usable token.
         delete contexts[to];
         saveContexts(contextFile, contexts);
         boundContextToken = undefined;

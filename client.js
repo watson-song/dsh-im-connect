@@ -44,6 +44,9 @@ window.__ModuleLoader__.load({
         profile: 'Profile',
         patchFile: 'Patch file',
         workspace: 'Workspace',
+        model: 'Default model',
+        modelProvider: 'Model provider',
+        models: 'Available models',
         timeoutMinutes: 'Timeout (minutes)',
         permissionMode: 'Permission mode',
         approvalPolicy: 'Approval policy',
@@ -59,6 +62,11 @@ window.__ModuleLoader__.load({
         arrayPlaceholder: 'Comma-separated; empty clears the list',
         saved: 'Saved',
         saveFailed: 'Save failed — the change was refused',
+        notifyArm: 'Notify me when this reply completes (Weixin first, Feishu fallback)',
+        notifyArmed: 'Notification armed — you will be pinged when this reply completes',
+        notifySent: 'Notification sent',
+        notifyFailedBell: 'Notification failed — see the plugin log',
+        notifyFailed: 'Could not set the notification',
         panelLabel: 'IM Connect',
         panelSummary: 'Feishu and WeChat bridge status, app credentials, and the chat→session mappings.',
         sectionWeixin: 'WeChat (iLink)',
@@ -128,6 +136,9 @@ window.__ModuleLoader__.load({
         profile: 'Profile',
         patchFile: 'Patch 文件',
         workspace: '工作目录',
+        model: '默认模型',
+        modelProvider: '模型提供方',
+        models: '可选模型',
         timeoutMinutes: '超时（分钟）',
         permissionMode: '权限模式',
         approvalPolicy: '审批策略',
@@ -143,6 +154,11 @@ window.__ModuleLoader__.load({
         arrayPlaceholder: '逗号分隔；留空清空列表',
         saved: '已保存',
         saveFailed: '保存失败——修改被拒绝',
+        notifyArm: '回复完成后通知我（微信优先，飞书备用）',
+        notifyArmed: '已开启通知——回复完成后会推送给你',
+        notifySent: '通知已发送',
+        notifyFailedBell: '通知发送失败——详见插件日志',
+        notifyFailed: '通知设置失败',
         panelLabel: 'IM 连接',
         panelSummary: '飞书与微信桥接状态、应用凭证，以及聊天与 dsh 会话的映射管理。',
         sectionWeixin: '微信接入（iLink）',
@@ -456,6 +472,9 @@ window.__ModuleLoader__.load({
             text('profile', ['dsh', 'profile']),
             text('patchFile', ['dsh', 'patchFile']),
             text('workspace', ['dsh', 'workspace']),
+            text('model', ['dsh', 'model'], { placeholder: 'e.g. deepseek-flash-latest' }),
+            text('modelProvider', ['dsh', 'modelProvider'], { placeholder: 'sf-llm' }),
+            ListField({ label: tt('models'), path: ['dsh', 'models'], value: get(['dsh', 'models']), onCommit: commit, placeholder: tt('arrayPlaceholder') }),
             NumberField({ label: tt('timeoutMinutes'), path: ['dsh', 'timeoutMinutes'], value: get(['dsh', 'timeoutMinutes']), onCommit: commit }),
             text('permissionMode', ['dsh', 'permissionMode'], { placeholder: 'read-only / workspace-write / danger-full-access' }),
             text('approvalPolicy', ['dsh', 'approvalPolicy'], { placeholder: 'ask / never' }),
@@ -1039,6 +1058,165 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /** Armed message ids, kept across re-renders within this page lifetime. */
+    const armedBells = new Set();
+
+    /**
+     * Shared bell-outcome store: messageId → 'sent' | 'failed' | 'armed',
+     * polled from the plugin API while any bell is mounted. All bells read
+     * one store so a completed notice colors every row that shows it. The
+     * same poll carries channel availability; with neither Weixin nor
+     * Feishu configured, bells render nothing.
+     */
+    const bellOutcomes = new Map();
+    let bellChannels = null; // { weixin, feishu } once the first poll answers
+    const bellListeners = new Set();
+    let bellPollTimer = null;
+
+    function bellPollOnce() {
+      return fetch(`${API_BASE}/notify/state`, { headers: { accept: 'application/json' } })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!data) return;
+          bellOutcomes.clear();
+          for (const o of (data.outcomes ?? [])) {
+            if (o && typeof o.messageId === 'string') bellOutcomes.set(o.messageId, o.state);
+          }
+          bellChannels = data.channels ?? null;
+          for (const fn of bellListeners) fn();
+        })
+        .catch(() => { /* transient; the next tick retries */ });
+    }
+
+    function bellPollAttach() {
+      bellListeners.add(bellPollOnce);
+      bellPollOnce();
+      if (bellPollTimer === null) bellPollTimer = setInterval(bellPollOnce, 3000);
+    }
+
+    function bellPollDetach() {
+      bellListeners.delete(bellPollOnce);
+      if (bellListeners.size === 0 && bellPollTimer !== null) {
+        clearInterval(bellPollTimer);
+        bellPollTimer = null;
+      }
+    }
+
+    /** Small bell glyph; filled variant marks the armed state. */
+    function BellGlyph(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16;
+      const filled = props?.filled === true;
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': 'true',
+        fill: filled ? 'currentColor' : 'none',
+        stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+        style: { display: 'block' },
+      },
+        h('path', { d: 'M6 10a6 6 0 1 1 12 0c0 4 1.2 5.4 2 6.4.3.4 0 1.1-.6 1.1H4.6c-.6 0-.9-.7-.6-1.1.8-1 2-2.4 2-6.4Z' }),
+        h('path', { d: 'M10.3 20.5a2 2 0 0 0 3.4 0' }),
+      );
+    }
+
+    const bellStyles = {
+      button: {
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: 26, height: 26, padding: 0, borderRadius: 8, border: '0.5px solid transparent',
+        background: 'transparent', cursor: 'pointer', color: 'var(--dsw-alias-label-tertiary)',
+      },
+      buttonArmed: {
+        color: 'var(--dsw-alias-state-warn-primary)',
+        borderColor: 'var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-interactive-bg-hover)',
+      },
+      buttonSent: {
+        color: 'var(--dsw-alias-state-success-primary)',
+        borderColor: 'var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-interactive-bg-hover)',
+      },
+      buttonFailed: {
+        color: 'var(--dsw-alias-state-error-primary)',
+        borderColor: 'var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-interactive-bg-hover)',
+      },
+    };
+
+    /**
+     * One user message's notification bell. States: gray (off), amber
+     * (armed — waiting for the turn to end), green (notice sent), red (send
+     * failed). Arming posts to the plugin's own API; the Host pushes the
+     * Feishu notice when the session's turn ends, so it works with the page
+     * closed.
+     */
+    function makeNotifyBell(boundT) {
+      return function NotifyBell(props) {
+        const tt = typeof props?.t === 'function' ? props.t : boundT;
+        const messageId = typeof props?.messageId === 'string' ? props.messageId : '';
+        const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : '';
+        const [armed, setArmed] = useState(() => armedBells.has(messageId));
+        const [busy, setBusy] = useState(false);
+        const [poll, setPoll] = useState(null); // { outcomes, channels } | null
+
+        useEffect(() => {
+          bellPollAttach();
+          const sync = () => setPoll({ outcomes: new Map(bellOutcomes), channels: bellChannels });
+          bellListeners.add(sync);
+          return () => {
+            bellListeners.delete(sync);
+            bellPollDetach();
+          };
+        }, []);
+
+        if (!messageId || !sessionId) return null;
+        // Neither channel configured → the bell has nothing to deliver
+        // through; hide it entirely once the first poll has answered.
+        const channels = poll?.channels;
+        if (channels && channels.weixin !== true && channels.feishu !== true) return null;
+
+        const outcome = poll?.outcomes?.get(messageId);
+        const tone = outcome === 'sent' ? 'sent'
+          : outcome === 'failed' ? 'failed'
+            : (armed || outcome === 'armed') ? 'armed' : 'off';
+
+        const toggle = async () => {
+          const next = !armed;
+          setBusy(true);
+          try {
+            const res = await fetch(`${API_BASE}/notify/arm`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId, messageId, active: next }),
+            });
+            if (!res.ok) throw new Error(String(res.status));
+            if (next) armedBells.add(messageId); else armedBells.delete(messageId);
+            setArmed(next);
+          } catch {
+            setArmed(false);
+            armedBells.delete(messageId);
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        const title = tone === 'sent' ? tt('notifySent')
+          : tone === 'failed' ? tt('notifyFailedBell')
+            : tone === 'armed' ? tt('notifyArmed') : tt('notifyArm');
+
+        const style = tone === 'sent' ? { ...bellStyles.button, ...bellStyles.buttonSent }
+          : tone === 'failed' ? { ...bellStyles.button, ...bellStyles.buttonFailed }
+            : tone === 'armed' ? { ...bellStyles.button, ...bellStyles.buttonArmed }
+              : bellStyles.button;
+
+        return h('button', {
+          className: 'f-bell',
+          style,
+          disabled: busy || tone === 'sent' || tone === 'failed',
+          title,
+          'aria-pressed': tone === 'armed' ? 'true' : 'false',
+          onClick: toggle,
+        }, h(BellGlyph, { filled: tone !== 'off' }));
+      };
+    }
+
     return {
       inject: ['slots', 'locale', 'configForms', 'layout', 'uiWorkspace', 'sessions', 'workspaces'],
       apply(ctx) {
@@ -1074,6 +1252,19 @@ window.__ModuleLoader__.load({
             label: () => t('panelLabel'),
           }, FeishuPanelIcon)),
           'im-connect client: sidebar entry',
+        );
+        // The bell on one durable user message: arm a Feishu completion notice
+        // for that session's current turn. Arming rides the plugin's own API;
+        // the Host half sends the notice when the agent next goes idle, so it
+        // works with the page closed.
+        ctx.effect(
+          () => ctx.slots.inject('conversation.chat.user-actions', () => ctx.slots.register({
+            name: 'conversation.chat.user-actions',
+            id: 'im-connect-notify-bell',
+            order: 10,
+            locale: LOCALE_NS,
+          }, makeNotifyBell(t))),
+          'im-connect client: user-message notify bell',
         );
       },
     };

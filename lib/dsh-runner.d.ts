@@ -46,6 +46,8 @@ export interface RunDshOptions {
     sessionId?: string;
     /** Per-call working directory override (the sandbox writable root follows it). */
     cwd?: string;
+    /** Per-call model id; overrides `cfg.model` for this run. */
+    model?: string;
     /** Called for every parsed event as it streams in. */
     onEvent?: (event: DshEvent) => void;
 }
@@ -59,6 +61,26 @@ export declare class DshError extends Error {
     readonly stderrTail: string;
     constructor(message: string, exitCode: number | null, stderrTail: string);
 }
+/**
+ * Why dsh refused a saved session id before the task could start.
+ * - `missing`: the session was pruned / unknown; retrying without the id is
+ *   the right move.
+ * - `preset`: the session runs under a desktop agent preset this headless
+ *   profile does not compose. The desktop Host can still continue it through
+ *   its in-process session controller.
+ * - `incompatible`: any other Session the one-shot runner may not adopt
+ *   (subagent child, cwd conflict, …); the chat needs a fresh session.
+ */
+export type SessionAdoptionFailure = 'missing' | 'preset' | 'incompatible';
+/**
+ * Classify a failed run as a rejected saved session id.
+ *
+ * dsh reports the reason as a JSON `error` event on stdout (captured into the
+ * DshError message) and mirrors it to stderr, so both are checked. Ordinary
+ * task failures (provider errors, tool failures) are not adoption failures and
+ * return null — their saved session stays valid.
+ */
+export declare function classifySessionAdoptionFailure(err: unknown): SessionAdoptionFailure | null;
 /**
  * Run one dsh headless task and resolve with the final answer.
  *

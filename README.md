@@ -64,6 +64,9 @@ cp provider.example.yml provider.yml   # 若仓库已带 provider.yml 可跳过
 | `dsh.workspace` | dsh 的工作目录（agent 操作哪个项目）。 |
 | `dsh.profile` | 默认 `headless`。 |
 | `dsh.patchFile` | 提供方补丁，默认 `./provider.yml`，让 headless 用你的网关/模型。 |
+| `dsh.model` | 默认模型 id（例如 `deepseek-flash-latest`）；聊天里 `/model` 可按会话覆盖。 |
+| `dsh.modelProvider` | 与 `dsh.model` 配对的 provider 名，默认 `sf-llm`。 |
+| `dsh.models` | `/model` 展示并校验的可选模型 id 列表；留空则接受任意 id。 |
 | `dsh.permissionMode` | 如 `workspace-write`，允许在 workspace 内改文件。 |
 | `dsh.timeoutMinutes` | 单任务超时，默认 30。 |
 | `bridge.allowChatIds` / `allowSenderIds` | 白名单；留空=全部允许。生产建议填。 |
@@ -113,6 +116,22 @@ npm start -- --task "用一个词回答：OK"
 无需去 Web 侧栏管理面板操作。指令同样走该聊天的串行队列：若有任务正在运行，
 重置会等它结束后再执行，避免旧 session id 被运行中的任务写回。
 
+若映射的 dsh 会话已经不存在（或 headless 明确不能接管、桌面 Host 也无法继续），插件会
+自动重置该聊天的映射、在当前工作区新开会话继续这条消息，并在回复开头说明原因。
+若该会话是在桌面版以 agent 预设（如 `standard`）运行的（headless one-shot 不能续接），
+而插件跑在桌面 Host 里，插件会改用 Host 的 `sessionController` 在**同一会话**上直接发起
+这一轮并等它结束 —— 不会新建会话。
+
+`/use <session-id 或前缀>` 把当前聊天接管到一个已存在的 dsh 会话（例如桌面端做了一半的
+会话）；`/use` 不带参数会列出最近的会话。接管后直接发消息即可继续；桌面端与飞书/微信读写
+的是同一份会话记录。这是通过桌面 Host 的 `sessionController`（`prompt` / `wait`）完成的，
+需要该服务在当前 profile 中存在（桌面版有，headless profile 没有）。
+
+`/model` 查看当前模型和可选列表；`/model <model-id>` 只切换当前聊天，下一条消息生效；
+`/model reset` 清除该聊天的覆盖，回退到 `dsh.model` / profile 默认。模型选择按
+`chat_id` 持久化在 `.dsh-sessions.json`，飞书和微信各自独立。切换不会重置会话，
+需要全新上下文请再发 `/new`。
+
 ### 微信接入（iLink Bot）
 
 无需公网 IP：插件直接用腾讯 iLink Bot 后端的**客户端长轮询**接收微信消息，扫码即可绑定。
@@ -137,9 +156,39 @@ npm start -- --task "用一个词回答：OK"
 - token 是会话能力令牌，用户约 24 小时没给 bot 发消息就会过期。这时 iLink 返回
   `HTTP 200 + ret=-2 / "prepare failed"`，tool 会明确报错并清掉失效 token，而不是
   像旧版本那样误报“已发送”。处理方式：让用户在微信里给 bot 发任意一条消息，再重试。
+- 长文本按 1800 字换行边界分段发送，段间间隔 600ms；遇到 `ret=-2 / prepare failed`
+  会再等 1.2s 重试一次（iLink 对连续过快发送也用同一个错误码）。只有**第 1 段之前**
+  就失败才会清掉 token；若前面已有分段送达，错误会明确写出“已发出前 N/M 段”，且保留
+  token，避免用户收到了一部分却被说成“没发出去”、或误删仍有效的 token。
 
 > 这是主动发消息能力：会话中的提示注入可能让 agent 给绑定用户发内容。当前只有单一绑定
 > 用户，先保持最小实现；需要更严格边界时可以在 tool 里加确认或内容白名单。
+
+### 飞书主动通知（`feishu_send`）
+
+与 `weixin_send` 对称的飞书 Agent Tool，同样通过可选的 `ctx.inject(['tools'])` 注册：
+
+- 参数：`text`（必填）、`chatId`（可选，目标聊天的 `oc_…` id）。
+- **`chatId` 省略时发给最近活跃的飞书聊天**（最后一条给 bot 发过消息的聊天，取自
+  session 映射），所以"飞书通知我 / 提醒我 / 飞书告诉我"是一句话调用；没有历史聊天时
+  会明确报错要求给 id。
+- 发送走飞书 **REST API**（`im.v1.message.create`），不依赖长连接：凭证有效即可发送，
+  桥接未运行也能发；凭证从 volatile 配置活读，表单改完下一次发送即生效。
+- 返回 `{ sent, text, chatId, messageId }`；飞书 API 报错时原样透出 code 和 message。
+
+> 安全边界与 `weixin_send` 相同：这是会话可用的主动发消息能力，agent 可向任意
+> `chatId` 发文本。如需收紧，可在 tool 里加 chat 白名单（复用 `bridge.allowChatIds`）。
+
+### 消息完成通知（消息条目上的铃铛）
+
+Web 端聊天里每条**用户消息**下方多了一个铃铛按钮（本插件通过
+`conversation.chat.user-actions` 槽位注册）：
+
+- 点击即"开启"——该会话当前这轮 agent **完成后**，插件把最终回复推送到
+  **最近活跃的飞书聊天**（同 `feishu_send` 的缺省目标）；再点一次取消。
+- 推送在 Host 侧完成（`agent/status` idle 事件触发），**页面关掉也会收到**。
+- 状态存内存：插件重载会清掉未触发的铃铛；页面刷新后按钮视觉复位但已登记的
+  通知仍会发出。通知文案取该轮最后一条助手文本（截断 600 字）。
 
 ## 4. 常驻（macOS launchd，登录自启 + 崩溃拉起）
 
@@ -172,6 +221,7 @@ src/
   cli.ts            # 独立进程入口（读 config.json / --task 干跑）
   config.ts         # 配置归一化（文件与插件共用 per-section normalizer）
   dsh-runner.ts     # spawn dsh + 解析 NDJSON 事件 + 会话续传
+  host-session.ts   # 经桌面 Host 的 sessionController 继续同一个会话（agent preset / /use）
   feishu.ts         # 飞书长连接、事件分发、卡片流式回写
   weixin.ts         # 微信 iLink Bot 长轮询、扫码登录、收发
   session-store.ts  # chat_id → sessionId 持久化
@@ -294,7 +344,7 @@ dsh plugin --profile web add dsh-im-connect
 > 软链，**不会安装本包的依赖**。Node 会从项目真实路径解析
 > `@deepseek-ai/schemastery` 等依赖，所以 link 安装前必须在项目根目录执行
 > `npm install`，并且不要删除项目的 `node_modules`。生产 profile 建议直接装 npm 版
-> （`dsh plugin --profile web add dsh-im-connect@0.2.2`），依赖由 pnpm 管理。
+> （`dsh plugin --profile web add dsh-im-connect@0.3.0`），依赖由 pnpm 管理。
 >
 > 如果启动时看到
 > `Cannot find package '@deepseek-ai/schemastery' imported from .../dsh-feishu-connect/lib/index.js`，
@@ -348,7 +398,7 @@ bundle，用户点安装时用 `marketInstallTarget` 生成 `pnpm add` 的 spec�
 - `format: 1`，`title` 必填（`LocalizedText`，必须含 `en`）。
 - 每个插件 `name` 是 npm 包名，`versions` 非空并按 SemVer 降序。
 - `source` 二选一：
-  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.2.2`）；
+  - `{ "type": "npm" }`（从当前 registry 安装 `dsh-im-connect@0.3.0`）；
   - `{ "type": "git", "url": "https://github.com/<owner>/<repo>", "commit": "<40位sha>", "path": "可选子目录" }`。
 
 发布流程：

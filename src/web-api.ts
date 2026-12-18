@@ -55,6 +55,17 @@ export interface FeishuWebApi {
   weixinLoginStart(): Promise<WeixinLoginSnapshot>;
   /** Abort login, delete the auth file, and stop the bridge. */
   weixinDisconnect(): Promise<void>;
+  /**
+   * Arm or disarm the completion notification for one session. When armed,
+   * the plugin sends a Feishu message to the most recently active chat once
+   * that session's current turn settles.
+   */
+  armNotify(sessionId: string, messageId: string, active: boolean): { armed: boolean };
+  /** Recent bell outcomes (armed / sent / failed) keyed by messageId, plus which channels can deliver. */
+  notifyState(): {
+    outcomes: Array<{ messageId: string; sessionId: string; state: string; at: number }>;
+    channels: { weixin: boolean; feishu: boolean };
+  };
 }
 
 /** Minimal cordis Context face used here (the real Context is structural). */
@@ -176,6 +187,11 @@ export function registerFeishuWebApi(ctx: PluginContext, api: FeishuWebApi): () 
         return;
       }
 
+      if (req.method === 'GET' && pathname === `${API_BASE}/notify/state`) {
+        sendJson(res, 200, { ok: true, outcomes: api.notifyState() });
+        return;
+      }
+
       if (req.method === 'POST') {
         if (!sameOrigin(req, () => webServer.getOrigin())) {
           sendEmpty(res, 403, 'cross-origin refused');
@@ -211,6 +227,25 @@ export function registerFeishuWebApi(ctx: PluginContext, api: FeishuWebApi): () 
         if (pathname === `${API_BASE}/weixin/disconnect`) {
           await api.weixinDisconnect();
           sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (pathname === `${API_BASE}/notify/arm`) {
+          let body: unknown;
+          try {
+            body = JSON.parse((await readBody(req)) || '{}');
+          } catch {
+            sendJson(res, 400, { ok: false, error: 'invalid json body' });
+            return;
+          }
+          const b = body as { sessionId?: unknown; messageId?: unknown; active?: unknown };
+          if (typeof b.sessionId !== 'string' || b.sessionId.length === 0) {
+            sendJson(res, 400, { ok: false, error: 'sessionId required' });
+            return;
+          }
+          const messageId = typeof b.messageId === 'string' ? b.messageId : '';
+          const active = b.active === true;
+          const out = api.armNotify(b.sessionId, messageId, active);
+          sendJson(res, 200, { ok: true, ...out });
           return;
         }
         sendJson(res, 404, { ok: false, error: 'not found' });

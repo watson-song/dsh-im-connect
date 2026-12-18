@@ -8,6 +8,8 @@ interface Entry {
   workspace?: string;
   /** Session id per workspace, so `/cd` back to a dir restores its session. */
   byWorkspace?: Record<string, string>;
+  /** Per-chat model override selected with `/model`. */
+  model?: string;
 }
 
 type Table = Record<string, Entry>;
@@ -19,6 +21,8 @@ export interface SessionRow {
   /** Effective workspace (absolute path) the chat is currently anchored to. */
   workspace: string;
   updatedAt: number;
+  /** Per-chat model override, when the user selected one with `/model`. */
+  model?: string;
 }
 
 /**
@@ -65,6 +69,30 @@ export class SessionStore {
     entry.byWorkspace[ws] = sessionId;
     this.table[chatId] = entry;
     this.scheduleSave();
+  }
+
+  /** Model override for the chat, if the user selected one. */
+  getModel(chatId: string): string | undefined {
+    return this.table[chatId]?.model || undefined;
+  }
+
+  /** Persist a per-chat model override; the next turn uses it. */
+  setModel(chatId: string, model: string): void {
+    const entry = this.table[chatId] ?? { sessionId: '', updatedAt: 0 };
+    entry.model = model;
+    entry.updatedAt = Date.now();
+    this.table[chatId] = entry;
+    this.scheduleSave();
+  }
+
+  /** Drop the per-chat override; returns whether one existed. */
+  clearModel(chatId: string): boolean {
+    const entry = this.table[chatId];
+    if (!entry?.model) return false;
+    delete entry.model;
+    entry.updatedAt = Date.now();
+    this.scheduleSave();
+    return true;
   }
 
   /** Effective workspace a chat is anchored to (absolute path). */
@@ -123,6 +151,7 @@ export class SessionStore {
         sessionId: entry.sessionId,
         workspace: entry.workspace ?? this.defaultWorkspace,
         updatedAt: entry.updatedAt,
+        model: entry.model,
       }))
       .sort((a, b) => a.updatedAt - b.updatedAt);
   }

@@ -1,5 +1,6 @@
 import type { BridgeConfig, DshConfig, WeixinConfig } from './config.js';
 import type { SessionStore } from './session-store.js';
+import { type HostSessionRunner } from './host-session.js';
 export declare const DEFAULT_WEIXIN_BASE_URL = "https://ilinkai.weixin.qq.com";
 /** Persisted QR-login credentials (written by `weixin-login`). */
 export interface WeixinAuth {
@@ -15,7 +16,15 @@ export declare function loadWeixinAuth(file: string): WeixinAuth;
 export declare class WeixinSendError extends Error {
     readonly code: 'context-token' | 'send-failed';
     readonly ret?: number | undefined;
-    constructor(message: string, code: 'context-token' | 'send-failed', ret?: number | undefined);
+    /** Chunks delivered before the failure; > 0 means the recipient got a partial message. */
+    readonly sentChunks: number;
+    /** Total chunks this text was split into. */
+    readonly totalChunks: number;
+    constructor(message: string, code: 'context-token' | 'send-failed', ret?: number | undefined, 
+    /** Chunks delivered before the failure; > 0 means the recipient got a partial message. */
+    sentChunks?: number, 
+    /** Total chunks this text was split into. */
+    totalChunks?: number);
 }
 export interface WeixinLoginOptions {
     baseUrl?: string;
@@ -84,4 +93,4 @@ export declare function startWeixinBridge(cfg: {
     dsh: DshConfig;
     bridge: BridgeConfig;
     weixin: WeixinConfig;
-}, store: SessionStore): Promise<WeixinBridge>;
+}, store: SessionStore, hostSessions?: HostSessionRunner): Promise<WeixinBridge>;

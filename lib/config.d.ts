@@ -25,7 +25,18 @@ export interface DshConfig {
     approvalPolicy?: 'ask' | 'never';
     /** Extra directories to grant under workspace-write. */
     addDirs?: string[];
-    /** Hard timeout for a single task. Default: 30 minutes; 0 disables. */
+    /** Default model id for every chat; `/model` overrides it per chat. */
+    model?: string;
+    /** Provider paired with `model` in the generated per-run overlay. */
+    modelProvider?: string;
+    /** Model ids offered by `/model` and validated for per-chat selection. */
+    models?: string[];
+    /**
+     * Idle timeout: the longest the dsh child may run WITHOUT emitting any output
+     * before it is killed. Activity (thinking/text/tool events on stdout, or
+     * stderr) re-arms the window, so a long but active task is never killed.
+     * Default: 30 minutes; 0 disables.
+     */
     timeoutMinutes: number;
 }
 export interface BridgeConfig {
